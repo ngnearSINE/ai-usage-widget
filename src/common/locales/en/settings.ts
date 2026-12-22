@@ -364,7 +364,7 @@ export const EN_SETTINGS: Record<string, string> = {
   '여러 계정을 쓰려고 다른 데이터 폴더(--user-data-dir)로 띄운 Claude·Cursor 앱도 찾아서 조회해요. 같은 계정은 카드 하나로 묶어요.': 'Claude and Cursor apps started with another data folder (--user-data-dir) for extra accounts are found and checked too. The same account shares one card.',
   '아직 찾은 앱 프로필이 없어요.': 'No app profiles found yet.',
   '실행 중인 앱에서 프로필 찾기': 'Find profiles from running apps',
-  '다른 데이터 폴더로 띄운 앱을 2분마다 살펴 기억해요. 앱을 꺼도 계속 조회해요.': 'Checks every 2 minutes for apps started with another data folder and remembers them. They stay checked after the app closes.',
+  '다른 데이터 폴더로 띄운 앱을 15분마다 살펴 기억해요. 앱을 꺼도 계속 조회해요.': 'Checks every 15 minutes for apps started with another data folder and remembers them. They stay checked after the app closes.',
   '찾는 중…': 'Searching…',
   '깊게 찾기는 사용자 폴더 전체를 훑어요. 몇 초에서 20초쯤 걸려요.': 'Deep search scans your whole user folder. It takes a few seconds to about 20.',
   '계정 폴더 고르기': 'Choose account folder',

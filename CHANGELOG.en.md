@@ -4,6 +4,25 @@ What's new in each version of AI Usage Widget. When the app is set to English, t
 
 Korean notes: [CHANGELOG.md](CHANGELOG.md)
 
+## 1.9.0
+
+- **See which account to use now**: accounts of the same service sit side by side, and the best one to use now is marked **Pick**. A card that has run out shows when it refills and a button that opens the account to continue with. Turn this off under **Multiple accounts** in Settings → Display.
+- **Find a command (Ctrl+K) and Show shortcuts (?)**: type the name of a service, design or setting to run it right away. You can switch themes here too.
+- **Hold Ctrl and drag a corner to change the scale**: text and cards grow and shrink with the window or widget, from 80 to 150%.
+- **Hide emails**: shortens emails and account names on cards, the tray and notifications while you share your screen. It's under **Multiple accounts** in Settings → Display.
+- **Clearer reset times**: the actual time and the time left are shown together, like "today 15:00 · in 3h".
+- **Light theme by default**: new installs start in the light theme. If you already use the app, your theme stays as it is. The dark theme is now a neutral gray without the blue tint.
+- **Tidier settings**: there is a new menu on the left. **Language** moved to the **General** tab, and removing a service can be reversed with **Undo**.
+- **Small cards are easier to read**: numbers no longer get cut off on very small cards, and a card tells you when a limit it can't show is running low.
+- **Moving and paging cards**: dragging a card previews where it will land. When cards take several pages, turn them with the mouse wheel or PageUp/PageDown, and pick cards with Tab and Enter.
+- **Usage statistics**: larger text and scales that are easier to read.
+- **Readable taskbar dock**: fixed text on the dock being nearly invisible in the light theme. The dock now follows how light or dark your taskbar is.
+- **Services stay connected**: fixed the Gemini CLI card disappearing every time the app restarted, a frozen Codex connection not recovering until the app was restarted, and a CLI possibly being signed out when renewed sign-in information couldn't be written to its file.
+- Fixed a card saying both limits were fine while one was running low.
+- Fixed the statistics window showing only its top part when maximized, a hidden widget still receiving clicks, and one failed attempt to dock switching your setting to window mode.
+- **Lighter**: apps started with another data folder are looked for every 15 minutes instead of 2. To add one right away, use **Add an account from a folder** in Settings → Services. Reading a large Cursor state file no longer makes the app stutter.
+- **Safer View as web page**: folder paths on this PC and emails are no longer sent, and sign-in is paused for a while after several wrong passwords.
+
 ## 1.8.1
 
 - **Ubuntu (Linux) files are included again**: in 1.8.0 a build-time test failed only on Linux, so only the Windows files were published. This version has both Windows and Ubuntu files. Features are the same as 1.8.0 (automatic discovery of Claude and Cursor profiles started with another data folder, adding an account from a folder, multiple Cursor accounts, double-click the tray icon to find the window, and more — see 1.8.0 below).
