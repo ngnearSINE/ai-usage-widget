@@ -16,6 +16,16 @@ test('갱신 불가 안내: 흔한 경우를 쉬운 말로', () => {
   assert.match(tip, /이유: .*\n이렇게 해 보세요: .*\n지금 보이는 값은 2시간 전/)
 })
 
+test('갱신 불가 안내: Antigravity 오류는 종류 코드로, 한도 정보가 없는 Codex는 따로', () => {
+  const agy = (errorMessage: string) => staleNotice({ provider: 'antigravity', name: 'A', errorMessage })
+  assert.match(agy('agy CLI 로그인이 필요합니다 (ANTIGRAVITY_NOT_AUTHENTICATED)').title, /로그인이 끝났어요/)
+  assert.match(agy('agy CLI를 찾을 수 없습니다 (ANTIGRAVITY_CLI_NOT_FOUND)').title, /찾지 못했어요/)
+  for (const code of ['ANTIGRAVITY_CLI_TIMEOUT', 'ANTIGRAVITY_QUOTA_PARSE_ERROR', 'ANTIGRAVITY_QUOTA_UNAVAILABLE']) assert.match(agy(`agy CLI 오류 (${code})`).title, /새로 받지 못했/, code)
+  assert.match(staleNotice({ provider: 'codex', name: 'C', errorMessage: 'Codex 레이트리밋 정보가 비어 있습니다.' }).title, /한도를 알려 주지 않아요/)
+  assert.match(staleNotice({ provider: 'codex', name: 'C', errorMessage: 'error sending request for url' }).title, /인터넷/)
+  assert.match(staleNotice({ provider: 'claude', name: 'C', errorMessage: 'Claude 앱 사용량 응답 형식 오류' }).title, /새로 받지 못했/)
+})
+
 test('한 번 연결됐던 카드는 연결 안 된 서비스 숨기기를 켜도 보인다', () => {
   const acc = (id: string): AccountConfig => ({ id, name: id, provider: 'claude', enabled: true } as AccountConfig)
   const use = (id: string, status: AccountUsage['status'], everConnected?: boolean) => ({ id, status, everConnected } as AccountUsage)

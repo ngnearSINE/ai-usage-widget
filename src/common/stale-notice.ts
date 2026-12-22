@@ -13,10 +13,20 @@ export interface StaleNotice { title: string; reason: string; fix: string; kind:
 const has = (msg: string, ...words: string[]) => words.some(w => msg.toLowerCase().includes(w.toLowerCase()))
 const notice = (title: string, reason: string, fix: string, kind: StaleKind = 'login'): StaleNotice => ({ title, reason, fix, kind })
 
+const unknown = () => notice(tr('사용량을 새로 받지 못했어요'), tr('서비스에서 이번에는 답을 받지 못했어요.'), tr('잠시 뒤 저절로 다시 시도해요. 계속 이러면 설정 → 서비스에서 이 서비스를 확인해 주세요.'), 'unknown')
+
 export function staleNotice(u: Pick<AccountUsage, 'provider' | 'errorMessage' | 'name'>): StaleNotice {
   const msg = u.errorMessage || ''
   if (!msg) return notice(tr('정확한 값을 잠깐 받지 못했어요'), tr('서비스가 이번에는 대략적인 값만 알려 줬어요.'), tr('따로 할 일은 없어요. 다음 확인 때 저절로 바뀌어요.'), 'estimate')
-  if (has(msg, 'ENOTFOUND', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'fetch failed', 'network', 'net::', '인터넷', 'timeout', 'timed out', 'aborted')) // i18n-ok
+  // agy CLI가 돌려준 오류는 종류 코드가 붙어 있어 낱말로 짐작하지 않고 코드로 가른다.
+  if (u.provider === 'antigravity' && has(msg, 'ANTIGRAVITY_NOT_AUTHENTICATED'))
+    return notice(tr('Antigravity 로그인이 끝났어요'), tr('Antigravity 로그인을 찾지 못했거나 만료됐어요.'), tr('Antigravity를 열어 로그인하거나 터미널에서 agy 를 실행해 로그인해 주세요.'))
+  if (u.provider === 'antigravity' && has(msg, 'ANTIGRAVITY_CLI_NOT_FOUND'))
+    return notice(tr('Antigravity를 찾지 못했어요'), tr('이 PC에서 Antigravity 프로그램을 찾지 못했어요.'), tr('Antigravity를 설치하고 한 번 실행해 로그인해 주세요.'), 'missing')
+  if (has(msg, 'ANTIGRAVITY_', '응답 시간 초과', '제때 답하지', '응답 형식')) return unknown() // i18n-ok
+  if (u.provider === 'codex' && has(msg, '레이트리밋 정보가 비어')) // i18n-ok
+    return notice(tr('이 계정은 한도를 알려 주지 않아요'), tr('Codex가 이 계정의 5시간·주간 한도를 보내지 않았어요. 크레딧으로 쓰는 요금제가 그럴 수 있어요.'), tr('따로 할 일은 없어요. 보지 않을 카드면 설정 → 서비스에서 숨기세요.'), 'noquota')
+  if (has(msg, 'ENOTFOUND', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'fetch failed', 'error sending request', 'network', 'net::', '인터넷', 'timeout', 'timed out', 'aborted')) // i18n-ok
     return notice(tr('인터넷에 연결되지 않았어요'), tr('서비스에 접속하지 못했어요.'), tr('인터넷이 다시 연결되면 저절로 새 값을 받아와요.'), 'network')
   if (has(msg, '429', '요청 제한', 'rate limit', '쉬는 중')) // i18n-ok
     return notice(tr('서비스가 잠깐 조회를 막았어요'), tr('짧은 시간에 너무 자주 물어봐서 잠시 쉬라고 했어요.'), tr('몇 분 뒤 저절로 다시 시도해요. 기다리면 돼요.'), 'ratelimit')
@@ -46,11 +56,9 @@ export function staleNotice(u: Pick<AccountUsage, 'provider' | 'errorMessage' | 
     return notice(tr('Codex를 찾지 못했어요'), tr('이 PC에서 Codex 프로그램을 찾지 못했어요.'), tr('Codex 앱이나 Codex CLI를 설치하고 로그인해 주세요.'), 'missing')
   if (u.provider === 'codex' && has(msg, '로그인', 'auth', '401', 'login')) // i18n-ok
     return notice(tr('Codex 로그인이 끝났어요'), tr('Codex 로그인 시간이 지났어요.'), tr('Codex 앱을 열거나 터미널에서 codex login 을 실행해 주세요.'))
-  if (u.provider === 'antigravity' && has(msg, 'agy', 'CLI', 'NOT_FOUND'))
-    return notice(tr('Antigravity를 찾지 못했어요'), tr('이 PC에서 Antigravity 프로그램을 찾지 못했어요.'), tr('Antigravity를 설치하고 한 번 실행해 로그인해 주세요.'), 'missing')
   if (has(msg, '401', '403', 'unauthorized', '로그인', 'auth')) // i18n-ok
     return notice(tr('로그인이 끝났어요'), tr('{name} 로그인 시간이 지났어요.', { name: u.name || tr('이 서비스') }), tr('그 서비스의 앱이나 CLI를 한 번 열어 다시 로그인해 주세요.'))
-  return notice(tr('사용량을 새로 받지 못했어요'), tr('서비스에서 이번에는 답을 받지 못했어요.'), tr('잠시 뒤 저절로 다시 시도해요. 계속 이러면 설정 → 서비스에서 이 서비스를 확인해 주세요.'), 'unknown')
+  return unknown()
 }
 
 /** '방금'·'N분 전' 같은 지난 시간(분 단위 입력). */

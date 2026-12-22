@@ -115,7 +115,7 @@ test('목록: 기본·같은 이름·실행 중에 본 폴더·직접 추가한 
       assert.equal(AppProfiles.dirs('claude').length, 3, '제외한 폴더는 조회 목록에서 빠진다')
       assert.equal(AppProfiles.under(path.join(root, 'tool')).length, 2)
       // 같은 Cursor 사용자는 하나로 묶고 이메일을 읽는다.
-      const users = cursorUsers()
+      const users = await cursorUsers()
       assert.equal(users.length, 1)
       assert.equal(users[0].userId, 'user_B')
       assert.equal(users[0].email, 'b@x.io')
@@ -127,16 +127,19 @@ test('목록: 기본·같은 이름·실행 중에 본 폴더·직접 추가한 
   } finally { AppProfiles.reset(); fs.rmSync(root, { recursive: true, force: true }) }
 })
 
-test('Cursor 상태 DB는 바뀌지 않았으면 다시 읽지 않고, 바뀌면 새로 읽는다', () => {
+test('Cursor 상태 DB는 바뀌지 않았으면 다시 읽지 않고, 바뀌면 새로 읽는다', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aiu-cur-'))
   try {
     cursorProfile(dir, 'user_1', 'one@x.io')
     const gs = path.join(dir, 'User', 'globalStorage')
-    assert.equal(readCursorToken(gs)?.email, 'one@x.io')
-    assert.equal(readCursorToken(gs), readCursorToken(gs), '같은 결과 객체(다시 읽지 않음)')
+    assert.equal((await readCursorToken(gs))?.email, 'one@x.io')
+    // 크기와 시각이 그대로면 내용이 달라도 지난 결과를 쓴다(다시 읽지 않는다는 뜻).
+    const db = path.join(gs, 'state.vscdb'), st = fs.statSync(db), body = fs.readFileSync(db)
+    fs.writeFileSync(db, Buffer.alloc(body.length)); fs.utimesSync(db, st.atime, st.mtime)
+    if (fs.statSync(db).mtimeMs === st.mtimeMs) assert.equal((await readCursorToken(gs))?.email, 'one@x.io')
     fs.writeFileSync(path.join(gs, 'state.vscdb'), Buffer.from(`cursorAuth/accessToken${jwt('auth0|user_2', 4e9)} cursorAuth/cachedEmailtwo@x.io\x00index "cursorAuth/cachedEmail":1`, 'latin1'))
-    assert.equal(readCursorToken(gs)?.userId, 'user_2')
-    assert.equal(readCursorToken(gs)?.email, 'two@x.io')
+    assert.equal((await readCursorToken(gs))?.userId, 'user_2')
+    assert.equal((await readCursorToken(gs))?.email, 'two@x.io')
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
 

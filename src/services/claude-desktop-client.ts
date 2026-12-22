@@ -4,6 +4,7 @@ import type { AccountConfig, AccountUsage, QuotaInfo } from '../common/types.js'
 import { findClaudeDataDirs, fetchClaudeDesktopLiveUsage, ClaudeRateLimitError } from './claude-desktop-oauth.js'
 import { formatCountdown } from '../common/time-utils.js'
 import { msg } from '../common/i18n.js'
+import { CLAUDE_CODE_BRAND, failedUsage, quotaFromUsed } from './usage-quota.js'
 
 const MAX_SAMPLE_AGE_MS = 60 * 60 * 1000
 const LIVE_MIN_INTERVAL_MS = 2 * 60 * 1000
@@ -40,17 +41,6 @@ export function parseClaudeDesktopUsage(raw: unknown, account: AccountConfig, no
     throw new Error(msg('Claude 앱 사용량 기록에 유효한 값이 없습니다'))
   }
 
-  const quota = (used: number): QuotaInfo => {
-    const percentUsed = Math.round(used)
-    return {
-      remainingFraction: (100 - percentUsed) / 100,
-      percentLeft: 100 - percentUsed,
-      percentUsed,
-      resetCountdown: '--',
-      isExhausted: percentUsed >= 100
-    }
-  }
-
   const stale = now - latest.t > MAX_SAMPLE_AGE_MS
   return {
     id: account.id,
@@ -61,8 +51,8 @@ export function parseClaudeDesktopUsage(raw: unknown, account: AccountConfig, no
     tier: stale ? msg('앱 기록 (오래됨)') : msg('앱 기록'),
     dataSource: 'claude-desktop',
     status: stale ? 'stale' : 'ready',
-    primaryQuota: quota(latest.u.fh),
-    weeklyQuota: quota(latest.u.sd),
+    primaryQuota: quotaFromUsed(latest.u.fh),
+    weeklyQuota: quotaFromUsed(latest.u.sd),
     updatedAt: new Date(latest.t).toISOString()
   }
 }
@@ -120,28 +110,14 @@ export class ClaudeDesktopClient {
   public static fetchUsage(account: AccountConfig): AccountUsage {
     const historyPath = this.getUsageHistoryPath()
     if (!historyPath || !fs.existsSync(historyPath)) {
-      return this.error(account, msg('Claude 앱 사용량 기록이 없습니다'))
+      return failedUsage(account, CLAUDE_CODE_BRAND, 'error', msg('Claude 앱 사용량 기록이 없습니다'))
     }
 
     try {
       const raw = JSON.parse(fs.readFileSync(historyPath, 'utf-8'))
       return parseClaudeDesktopUsage(raw, account)
     } catch (err) {
-      return this.error(account, err instanceof Error ? err.message : String(err))
-    }
-  }
-
-  private static error(account: AccountConfig, reason: string): AccountUsage {
-    return {
-      id: account.id,
-      name: account.name || 'Claude Code',
-      provider: 'claude',
-      iconLetter: 'C',
-      brandColor: '#D97757',
-      status: 'error',
-      errorMessage: reason,
-      primaryQuota: { remainingFraction: 1, percentLeft: 100, percentUsed: 0, resetCountdown: '--' },
-      updatedAt: new Date().toISOString()
+      return failedUsage(account, CLAUDE_CODE_BRAND, 'error', err instanceof Error ? err.message : String(err))
     }
   }
 }

@@ -28,13 +28,16 @@ export interface AccountGroup {
 interface Candidate { id: string; low: number; weeklyReset: number }
 
 const lowest = (m: ServiceModel) => Math.min(...windowsOf(m).map(w => w.left))
-const usable = (u: AccountUsage, m: ServiceModel) => m.available && !u.isEstimated && windowsOf(m).length > 0 && lowest(m) > 0
+/** '갱신 지연' 값은 이만큼 새로울 때만 믿는다. 오래 끊긴 계정은 리셋 시각이 지나 100% 남은 것처럼 보일 뿐 지금 쓸 수 있는지 모른다. */
+const TRUST_STALE_MS = 3600e3
+const current = (u: AccountUsage, now: number) => u.status === 'ready' || (u.status === 'stale' && now - Date.parse(u.updatedAt) <= TRUST_STALE_MS)
+const usable = (u: AccountUsage, m: ServiceModel, now: number) => m.available && current(u, now) && !u.isEstimated && windowsOf(m).length > 0 && lowest(m) > 0
 
 function candidates(list: AccountUsage[], now: number): Candidate[] {
   const out: Candidate[] = []
   for (const u of list) {
     const m = serviceModel(u, now)
-    if (!usable(u, m)) continue
+    if (!usable(u, m, now)) continue
     out.push({ id: u.id, low: lowest(m), weeklyReset: m.ww?.resetMs ?? Infinity })
   }
   return out

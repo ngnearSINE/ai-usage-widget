@@ -4,36 +4,42 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, screen, shell, Tray } from 'electron'
 import os from 'node:os'
 import { IPC_CHANNELS } from '../common/ipc-events.js'
-import type { AccountConfig, AppState, WidgetConfig, MenuItemSpec, FolderInspection } from '../common/types.js'
+import type { AccountConfig, AppState, WidgetConfig } from '../common/types.js'
 import { AccountStore } from '../services/account-store.js'
 import { QuotaManager } from '../services/quota-manager.js'
 import { calculatePopupPosition, calculateWidgetPosition, getTaskbarInfo } from './taskbar-position.js'
-import { LocalAppDetector } from '../services/local-app-detector.js'
-import { AppProfiles, inspectProfileFolder, pathKey } from '../services/app-profiles.js'
-import { ClaudeOrgs } from '../services/claude-orgs.js'
-import { cursorUsers } from '../services/cursor-client.js'
-import { TaskbarDocker } from './taskbar-docker.js'
+import { AppProfiles } from '../services/app-profiles.js'
 import { CodexAppServerClient } from '../services/codex-app-server-client.js'
-import { LANG_NAMES, LANGUAGE_LABEL, locale, msg, resolveLang, setLang, tr, trText, type Lang, type LangSetting } from '../common/i18n.js'
-import { DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE, fitWindow, isDockTarget, minWindowHeight, scaleGesture, snapToEdges, visibleUsages } from '../common/widget-layout.js'
+import { TaskbarDocker } from './taskbar-docker.js'
+import { LANG_NAMES, LANGUAGE_LABEL, msg, resolveLang, setLang, tr, trText, type Lang, type LangSetting } from '../common/i18n.js'
+import { SHORTCUT_NAMES } from '../common/shortcuts.js'
+import { DEFAULT_WINDOW_SIZE, MIN_WINDOW_SIZE, SIZE_NAMES, fitWindow, isDockTarget, minWindowHeight, resizeGesture, scaleGesture, scaleOf, snapToEdges, visibleUsages } from '../common/widget-layout.js'
 import { sanitizeConfigPatch } from '../common/config-schema.js'
 import { ownColor } from '../common/bar-color.js'
+import { maskName, maskState } from '../common/privacy.js'
 import { DISPLAY_KEYS, displayOf, setDisplay } from '../common/display-options.js'
 import { Updater } from './updater.js'
-import { cliConfigDir, setCliRefreshEnabled } from '../services/claude-cli-refresh.js'
-import { CostScanner, type CostSource } from '../services/cost-scanner.js'
+import { setCliRefreshEnabled } from '../services/claude-cli-refresh.js'
+import { CostScanner } from '../services/cost-scanner.js'
 import { ModelPrices } from '../services/model-prices.js'
 import type { CostReport } from '../common/cost.js'
 import { findApp, findCli, openApp, openCli, warmLaunchers } from './service-launch.js'
 import { previewSpread, previewUsages } from '../common/preview-data.js'
-import { roundedWindowShape } from '../common/window-shape.js'
 import { UsageNotifier } from './notifier.js'
 import { UsageHistory } from './history-store.js'
 import { previewHistory } from '../common/history.js'
 import { previewDaily } from '../common/stats.js'
 import { DESIGNS, firstWindowLabel } from '../common/usage-model.js'
-import { SurfaceWindow, surfaceKind } from './surface-window.js'
+import { SurfaceWindow, loadView, surfaceKind } from './surface-window.js'
+import { appearanceOf } from '../common/surface.js'
 import { WebServer, DEFAULT_WEB_PORT, hashPassword } from './web-server.js'
+import { setAutoStart, syncAutoStart } from './autostart.js'
+import { costRoots } from './cli-folders.js'
+import { TipWindow } from './tip-window.js'
+import type { IpcContext } from './ipc/context.js'
+import { registerAccountIpc } from './ipc/accounts.js'
+import { registerProfileIpc } from './ipc/profiles.js'
+import { registerSettingsIoIpc } from './ipc/settings-io.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -72,66 +78,39 @@ if (isPreview) {
 if (process.platform === 'win32') app.setAppUserModelId(isPreview ? 'AI 사용량 (미리보기)' : 'AI 사용량') // i18n-ok: 알림 머리의 앱 ID(시작 때 한 번, 바꾸면 알림 묶음이 갈린다)
 let notifier: UsageNotifier | null = null
 let updater: Updater | null = null
-/** 집중 모드: 이 계정 하나만 보인다. 앱을 다시 켜면 풀린다(저장하지 않음). */
+/** 집중 모드로 보는 계정(하나만 보인다). 설정에 남겨 앱을 다시 켜도 이어진다. */
 let focusId: string | null = null
 function setFocus(id: string | null) {
   const next = id && accountStore.getAccounts().some(a => a.id === id) ? (focusId === id ? null : id) : null
   if (next === focusId) return
   focusId = next
-  // 앱을 다시 켜도 집중 모드가 이어지게 저장한다.
-  accountStore.saveConfig({ ...accountStore.getConfig(), focusId: next ?? undefined })
+  accountStore.patchConfig({ focusId: next ?? undefined })
   broadcastState()
   if (accountStore.getConfig().placementMode === 'docked') void updateWidgetBounds()
   else if (!next) growToFitCards()
 }
 
+/** 카드 구성이 바뀐 뒤: 집중해서 보던 카드가 사라졌으면 집중 모드를 끝내고, 카드가 늘어 창이 모자라면 늘린다. */
+function cardsChanged() {
+  const seen = accountStore.getAccounts().find(a => a.id === focusId)
+  if (focusId && (!seen || !seen.enabled || seen.hidden)) setFocus(null)
+  else if (!focusId && accountStore.getConfig().placementMode !== 'docked') growToFitCards()
+}
+
 /** 집중 모드를 풀었을 때 창이 카드 n장의 최소 높이보다 낮으면 그 높이까지 늘린다(왼쪽 위는 그대로, 화면 안으로). */
 function growToFitCards() {
   if (!widgetWindow || widgetWindow.isDestroyed()) return
-  const st = getAppState(), cards = Math.max(1, visibleUsages(st.usages, st.accounts, st.config).length)
-  const gap = Math.max(4, Math.min(16, st.config.cardGap ?? 6)), b = widgetWindow.getBounds()
-  const minH = Math.round(minWindowHeight(b.width / uiZoom(), cards, gap, !!accountStore.getConfig().hideHeader) * uiZoom())
+  const b = widgetWindow.getBounds(), minH = cardMetrics().minHeight(b.width)
   if (b.height >= minH) return
   const area = screen.getDisplayMatching(b).workArea
   const next = fitWindow({ ...b, height: Math.min(minH, area.height) }, area)
   widgetWindow.setBounds(next)
-  accountStore.saveConfig({ ...accountStore.getConfig(), windowBounds: next })
+  accountStore.patchConfig({ windowBounds: next })
   rememberLayout()
 }
 let history: UsageHistory | null = null
 let costScanner: CostScanner | null = null
 let modelPrices: ModelPrices | null = null
-
-/** 화면에서 받은 값이 있는 폴더의 절대 경로인지. */
-function isFolder(dir: unknown): dir is string {
-  try { return typeof dir === 'string' && path.isAbsolute(dir) && fs.statSync(dir).isDirectory() } catch { return false }
-}
-
-/**
- * 이 폴더가 어느 CLI의 로그인 폴더인지(앞쪽이 더 그럴듯한 것). Claude Code는 .credentials.json,
- * Codex·Grok은 둘 다 auth.json이라 내용(Codex는 tokens·auth_mode 항목)으로 순서를 정한다.
- */
-function cliProvidersIn(dir: string): Array<'codex' | 'xai' | 'claude'> {
-  const out: Array<'codex' | 'xai' | 'claude'> = []
-  if (fs.existsSync(path.join(dir, '.credentials.json'))) out.push('claude')
-  const auth = path.join(dir, 'auth.json')
-  if (fs.existsSync(auth)) {
-    let codex = false
-    try { const j = JSON.parse(fs.readFileSync(auth, 'utf-8')); codex = !!j && typeof j === 'object' && ('tokens' in j || 'auth_mode' in j) } catch { /* 형식을 모름 */ }
-    out.push(...(codex ? ['codex', 'xai'] as const : ['xai', 'codex'] as const))
-  }
-  return out
-}
-
-/** 비용 환산에 읽을 기록 폴더: 기본 로그인 폴더와 '다른 로그인 폴더' 계정의 폴더. */
-function costRoots(): Array<{ source: CostSource; dir: string }> {
-  const accs = accountStore.getAccounts()
-  const claude = [cliConfigDir(), ...accs.filter(a => a.provider === 'claude' && a.homeDir).map(a => a.homeDir!)]
-  const codex = [process.env.CODEX_HOME || path.join(app.getPath('home'), '.codex'), ...accs.filter(a => a.provider === 'codex' && a.homeDir).map(a => a.homeDir!)]
-  const uniq = (xs: string[]) => [...new Set(xs.map(x => path.resolve(x)))]
-  return [...uniq(claude).map(d => ({ source: 'claude' as const, dir: path.join(d, 'projects') })),
-    ...uniq(codex).flatMap(d => ['sessions', 'archived_sessions'].map(s => ({ source: 'codex' as const, dir: path.join(d, s) })))]
-}
 
 function costReport(): CostReport {
   return { ...costScanner!.progress, prices: modelPrices!.table, pricesAt: modelPrices!.updatedAt, daily: costScanner!.totals() }
@@ -145,13 +124,7 @@ if (!gotTheLock) {
   process.exit(0)
 }
 // 이미 실행 중일 때 시작 메뉴 등으로 다시 실행하면 숨겨 둔 위젯을 보여 준다(아무 반응이 없으면 실행이 안 된 줄 안다).
-app.on('second-instance', () => {
-  if (!widgetWindow || widgetWindow.isDestroyed()) return
-  widgetManuallyHidden = false
-  widgetHiddenForFullscreen = false
-  if (!widgetWindow.isVisible()) { widgetWindow.show(); void updateWidgetBounds() }
-  updateTrayMenu()
-})
+app.on('second-instance', () => { void showWidgetWindow() })
 const appPageUrl = () => pathToFileURL(path.join(__dirname, '../dist/index.html')).href
 // 앱 화면은 모두 로컬 파일이다. 링크나 스크립트로 다른 주소로 이동하거나 새 창을 여는 것을 막는다(외부 페이지는 openExternal로만).
 app.on('web-contents-created', (_event, contents) => {
@@ -178,8 +151,10 @@ const POPUP_WIDTH = 380
 const POPUP_HEIGHT = 440
 
 let isPopupLocked = false // 클릭으로 열었거나 팝업 조작 중일 때 자동 닫힘 방지
-let widgetManuallyHidden = false // 트레이 메뉴로 사용자가 직접 숨긴 경우 (전체화면 감지로 되살리지 않음)
-let widgetHiddenForFullscreen = false
+/** 위젯을 숨긴 까닭. user는 직접 숨긴 것(전체 화면 감지로 되살리지 않는다), fullscreen은 전체 화면 앱이 떠서. null이면 보인다. */
+let widgetHidden: 'user' | 'fullscreen' | null = null
+/** 앱을 끝내는 중. 이때만 위젯 창이 닫힌다. */
+let quitting = false
 let popupHideTimer: NodeJS.Timeout | null = null
 let popupRevealTimer: NodeJS.Timeout | null = null
 let lastDockedWidgetClickAt = 0
@@ -195,23 +170,39 @@ function guidePath(): string | null {
 }
 let guideKnown: boolean | undefined
 
-function getAppState(): AppState {
-  const accounts = accountStore.getAccounts()
+/** 화면에 보낼 계정별 값. 모델 전용 한도(Fable 등)를 숨긴 계정은 그 값을 빼고, 설정 화면이 스위치를 보이도록 이름만 남긴다. */
+function currentUsages(accounts = accountStore.getAccounts()) {
   const raw = isPreview ? previewUsages(Date.now(), previewSpread()).filter(u => accounts.some(a => a.id === u.id && a.enabled)) : quotaManager.getUsages()
-  // 모델 전용 한도(Fable 등)를 숨긴 계정은 그 값을 빼고, 설정 화면이 스위치를 보이도록 이름만 남긴다.
-  const usages = raw.map(u => {
+  return raw.map(u => {
     const acc = accounts.find(a => a.id === u.id), bar = ownColor(acc?.barColor)
     const v = acc?.showScoped === false && u.scopedQuotas?.length ? { ...u, scopedQuotas: undefined, scopedHidden: u.scopedQuotas.map(s => s.label) } : u
     return bar ? { ...v, barColor: bar } : v
   })
-  return {
+}
+
+/** 위젯(docked면 작업 표시줄 독)에 보이는 카드 수와, 그 너비에서 카드가 모두 들어가는 최소 창 높이. 집중 모드는 늘 한 장으로 본다. */
+function cardMetrics(docked = false) {
+  const accounts = accountStore.getAccounts(), config = accountStore.getConfig(), usages = currentUsages(accounts), zoom = uiZoom()
+  const count = focusId && usages.some(u => u.id === focusId) ? 1 : visibleUsages(usages, accounts, config, docked).length
+  const gap = Math.max(4, Math.min(16, config.cardGap ?? 6))
+  return { count, minHeight: (width: number) => Math.round(minWindowHeight(width / zoom, Math.max(1, count), gap, !!config.hideHeader) * zoom) }
+}
+
+/** 작업 표시줄이 밝은 색인지(독의 글씨색). 시작할 때 한 번 읽고, 붙어 있는 동안에는 바뀔 때마다 알림을 받는다. */
+let taskbarLight = false
+function setTaskbarLight(light: boolean) { if (light !== taskbarLight) { taskbarLight = light; broadcastState() } }
+
+function getAppState(): AppState {
+  const accounts = accountStore.getAccounts(), usages = currentUsages(accounts)
+  return maskState({
     preview: isPreview,
     lang: currentLang,
     acrylicSupported,
     dockSupported,
+    taskbarLight,
     launchers,
     // 미리보기도 이 PC에서 찾은 프로필을 보여 준다(읽기만 하고 조회하지 않는다).
-    profiles: AppProfiles.list(undefined, true),
+    profiles: AppProfiles.known(),
     config: (({ webPasswordHash: _h, ...c }) => c)(accountStore.getConfig()),
     accounts,
     usages,
@@ -224,8 +215,10 @@ function getAppState(): AppState {
     update: updater?.state,
     focus: focusId && usages.some(u => u.id === focusId) ? focusId : undefined,
     web: web ? { ...web.status, hasPassword: !!accountStore.getConfig().webPasswordHash } : undefined
-  }
+  })
 }
+/** 메뉴처럼 메인이 직접 쓰는 계정 이름('이메일 가리기'를 따른다). */
+const accountLabel = (a: AccountConfig) => accountStore.getConfig().maskEmail === true ? maskName(a.name) : a.name
 
 /** 웹 페이지로 보기: 설정대로 서버를 켜고 끈다. */
 function applyWeb() {
@@ -233,107 +226,89 @@ function applyWeb() {
   web?.apply({ enabled: c.webEnabled === true, remote: c.webRemote === true, port: c.webPort ?? DEFAULT_WEB_PORT, passwordHash: c.webPasswordHash })
 }
 
+/** 바뀐 상태를 열린 창 모두와 웹 페이지에 보낸다. 한 번에 여러 곳에서 불러도 모아서 한 번만 보낸다. */
+let broadcastQueued = false
 function broadcastState() {
-  const state = getAppState()
-  web?.push()
-  if (widgetWindow && !widgetWindow.isDestroyed()) {
-    widgetWindow.webContents.send(IPC_CHANNELS.STATE_CHANGED, state)
-  }
-  if (popupWindow && !popupWindow.isDestroyed()) {
-    popupWindow.webContents.send(IPC_CHANNELS.STATE_CHANGED, state)
-  }
-  if (settingsWindow && !settingsWindow.isDestroyed()) {
-    settingsWindow.webContents.send(IPC_CHANNELS.STATE_CHANGED, state)
-  }
-  // 정보·업데이트 창도 확인 중·받는 중·준비됨을 바로 보여 준다
-  if (aboutWindow && !aboutWindow.isDestroyed()) {
-    aboutWindow.webContents.send(IPC_CHANNELS.STATE_CHANGED, state)
-  }
-  if (statsWindow && !statsWindow.isDestroyed()) {
-    statsWindow.webContents.send(IPC_CHANNELS.STATE_CHANGED, state)
-  }
+  if (broadcastQueued) return
+  broadcastQueued = true
+  setImmediate(() => {
+    broadcastQueued = false
+    const state = getAppState()
+    web?.push(state)
+    // 숨은 팝업에는 보내지 않는다(열 때 POPUP_OPENED로 새 상태를 준다).
+    for (const win of [widgetWindow, popupWindow?.isDestroyed() === false && popupWindow.isVisible() ? popupWindow : null, settingsWindow, aboutWindow, statsWindow]) {
+      if (win && !win.isDestroyed()) win.webContents.send(IPC_CHANNELS.STATE_CHANGED, state)
+    }
+  })
+}
+/** 지금 다시 조회하고 끝나면 알린다. 미리보기는 합성 데이터라 조회하지 않는다. */
+async function refreshNow() {
+  if (!isPreview) await quotaManager.refreshAll()
+  broadcastState()
+}
+/** 설정을 바꾼다: 저장하고, 바뀐 만큼 적용하고, 열린 창에 알린다. */
+function changeConfig(patch: Partial<WidgetConfig>) {
+  const prev = accountStore.getConfig()
+  accountStore.patchConfig(patch)
+  applyConfigChange(prev, accountStore.getConfig())
+  broadcastState()
 }
 
+/** 저장된 설정이 prev에서 next로 바뀐 만큼 창·서비스에 적용한다(화면·메뉴·단축키·파일 불러오기 공용). 창 ↔ 작업 표시줄 전환은 setPlacement가 한다. */
+function applyConfigChange(prev: WidgetConfig, next: WidgetConfig) {
+  const changed = (...keys: Array<keyof WidgetConfig>) => keys.some(k => JSON.stringify(prev[k]) !== JSON.stringify(next[k]))
+  const docked = next.placementMode === 'docked'
+  // 스케일을 바꾸면 창 크기도 같은 비율로 바꿔 창 안의 배치가 그대로인 채 균일하게 커지고 작아지게 한다.
+  if (changed('fontScale')) setTimeout(() => { rescaleWindows((next.fontScale || 100) / (prev.fontScale || 100)); applyZoom() }, 0)
+  if (changed('openAtLogin')) setAutoStart(next.openAtLogin !== false)
+  if (changed('autoUpdate', 'updateHour')) updater?.schedule(next.autoUpdate !== false, next.updateHour ?? 3)
+  if (changed('refreshIntervalSec') && !isPreview) quotaManager.startPolling(next.refreshIntervalSec, false)
+  if (docked && changed('offsetPx', 'alignment', 'verticalOffsetPx')) void updateWidgetBounds()
+  if (changed('alwaysOnTop')) applyWindowTopmost(next)
+  // 제목줄을 다시 보이면 카드가 다 들어가도록 창 높이를 늘린다
+  if (changed('hideHeader') && !next.hideHeader && !docked && !focusId) growToFitCards()
+  if (changed('appearance', 'useAcrylic', 'opacity')) applySurface()
+  if (changed('clickThrough')) applyClickThrough()
+  if (changed('hideOnFullscreen')) startFullscreenWatch()
+  if (changed('language')) { applyLang(next.language); relabelForLanguage() }
+  if (changed('design') || changed('rememberPerMonitor') && next.rememberPerMonitor !== false) rememberLayout()
+  if (changed('shortcuts')) registerShortcuts()
+  if (changed('webEnabled', 'webRemote', 'webPort')) applyWeb()
+  if (changed('clickThrough', 'language', 'shortcuts', 'openAtLogin')) updateTrayMenu()
+}
 
-
-/* ---------- 마우스 설명 창 ---------- */
-// 작은 위젯 창 안에 그리면 잘리므로 창 밖까지 나오는 별도 창에 띄운다. 클릭은 통과시킨다.
-const TIP_HTML = `<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>
-html,body{margin:0;background:transparent;overflow:hidden}
-#t{display:block;width:max-content;max-width:300px;padding:7px 10px;border-radius:7px;font:12px/1.5 "Segoe UI Variable Text","Segoe UI","Malgun Gothic",sans-serif;
-background:var(--bg);color:var(--fg);border:1px solid var(--line);box-shadow:0 6px 18px rgba(0,0,0,.28);white-space:pre-wrap;word-break:keep-all}
-#t b{display:block;font-weight:650;margin-bottom:1px}#t span{display:block;color:var(--sub)}
-</style></head><body><div id="t"></div><script>
-window.setTip=(lines,dark)=>{const t=document.getElementById('t'),s=document.documentElement.style
-s.setProperty('--bg',dark?'#1d1e24':'#ffffff');s.setProperty('--fg',dark?'#ececf1':'#1d1e24');s.setProperty('--sub',dark?'#a3a4ae':'#666774');s.setProperty('--line',dark?'#3a3b45':'#d9dae2')
-t.replaceChildren(...lines.map((l,i)=>{const e=document.createElement(i?'span':'b');e.textContent=l;return e}))
-const r=t.getBoundingClientRect();return{w:Math.ceil(r.width),h:Math.ceil(r.height)}}
-</script></body></html>`
-let tipWindow: BrowserWindow | null = null
-let tipReady: Promise<void> | null = null
-let tipSeq = 0
-function ensureTipWindow() {
-  if (tipWindow && !tipWindow.isDestroyed()) return tipReady!
-  tipWindow = new BrowserWindow({ width: 10, height: 10, frame: false, transparent: true, show: false, focusable: false, skipTaskbar: true,
-    resizable: false, hasShadow: false, alwaysOnTop: true, title: tr('설명'), webPreferences: { nodeIntegration: false, contextIsolation: true } })
-  tipWindow.setIgnoreMouseEvents(true)
-  tipWindow.setAlwaysOnTop(true, 'screen-saver', 10000)
-  tipReady = tipWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(TIP_HTML)).catch(() => {})
-  return tipReady
-}
-function hideTip() {
-  tipSeq++
-  if (tipWindow && !tipWindow.isDestroyed() && tipWindow.isVisible()) tipWindow.hide()
-}
-async function showTip(sender: Electron.WebContents, text: string, rect: { x: number; y: number; width: number; height: number }) {
-  const seq = ++tipSeq
-  const win = BrowserWindow.fromWebContents(sender)
-  if (!win || win.isDestroyed() || !text) return
-  // 요소 좌표는 창 내용 기준(DIP). 작업표시줄에 도킹된 위젯은 Electron 좌표가 작업표시줄 기준이라 실제 화면 위치를 따로 구한다.
-  let origin = win.getContentBounds()
-  if (win === widgetWindow && accountStore.getConfig().placementMode === 'docked') {
-    const r = await TaskbarDocker.getWidgetScreenRect(win)
-    if (r) origin = { ...origin, x: r.x, y: r.y }
-  }
-  await ensureTipWindow()
-  if (seq !== tipSeq || !tipWindow || tipWindow.isDestroyed()) return
-  const c = accountStore.getConfig().appearance || 'dark'
-  const dark = c === 'system' ? nativeTheme.shouldUseDarkColors : c !== 'light'
-  const size = await tipWindow.webContents.executeJavaScript(`setTip(${JSON.stringify(String(text).split('\n').slice(0, 12))}, ${dark})`).catch(() => null) as { w: number; h: number } | null
-  if (!size || seq !== tipSeq || tipWindow.isDestroyed()) return
-  const t = { x: origin.x + rect.x, y: origin.y + rect.y, w: rect.width, h: rect.height }
-  const area = screen.getDisplayNearestPoint({ x: Math.round(t.x + t.w / 2), y: Math.round(t.y) }).workArea
-  const x = Math.max(area.x + 4, Math.min(t.x + t.w / 2 - size.w / 2, area.x + area.width - size.w - 4))
-  // 아래에 자리가 없으면(작업표시줄 도킹 등) 위에 띄운다.
-  const below = t.y + t.h + 6
-  const y = below + size.h <= area.y + area.height ? below : Math.max(area.y, t.y - size.h - 6)
-  tipWindow.setBounds({ x: Math.round(x), y: Math.round(y), width: size.w, height: size.h })
-  // 위젯도 '항상 위' 창이라, 숨겼다 다시 보이는 설명 창은 예전 순서 그대로면 위젯을 누른 뒤 그 뒤에 깔린다. 띄울 때마다 맨 앞으로 올린다.
-  tipWindow.setAlwaysOnTop(true, 'screen-saver', 10000)
-  tipWindow.showInactive()
-  tipWindow.moveTop()
-}
+const tips = new TipWindow({
+  dark: () => { const c = appearanceOf(accountStore.getConfig()); return c === 'system' ? nativeTheme.shouldUseDarkColors : c === 'dark' },
+  originOf: async win => (win === widgetWindow && accountStore.getConfig().placementMode === 'docked' && await TaskbarDocker.getWidgetScreenRect(win)) || win.getContentBounds(),
+})
 
 /* ---------- 모니터별 배치 ---------- */
 // 모니터 구성(위치·해상도·배율)마다 자유 창 위치·크기와 디자인을 기억했다가, 구성이 바뀌면 되살린다.
 function monitorKey() {
   return screen.getAllDisplays().map(d => `${d.bounds.x},${d.bounds.y},${d.bounds.width}x${d.bounds.height}@${d.scaleFactor}`).sort().join('|')
 }
+/** 지금 창 자리와 디자인을 기억한다. 작업 표시줄에 붙어 있을 때는 창 자리는 그대로 두고 디자인만 고친다. */
 function rememberLayout() {
-  const c = accountStore.getConfig()
-  if (c.rememberPerMonitor === false || c.placementMode === 'docked' || !c.windowBounds) return
-  accountStore.saveConfig({ ...c, layoutsByMonitor: { ...c.layoutsByMonitor, [monitorKey()]: { windowBounds: c.windowBounds, design: c.design } } })
+  const c = accountStore.getConfig(), key = monitorKey(), saved = c.layoutsByMonitor?.[key]
+  const windowBounds = c.placementMode === 'docked' ? saved?.windowBounds : c.windowBounds
+  if (c.rememberPerMonitor === false || !windowBounds) return
+  accountStore.patchConfig({ layoutsByMonitor: { ...c.layoutsByMonitor, [key]: { windowBounds, design: c.design } } })
 }
 /** 지금 모니터 구성에 저장된 배치가 있으면 설정에 적용한다. 적용했으면 true. */
 function restoreLayout() {
   const c = accountStore.getConfig(), saved = c.layoutsByMonitor?.[monitorKey()]
   if (c.rememberPerMonitor === false || !saved?.windowBounds) return false
-  accountStore.saveConfig({ ...c, windowBounds: saved.windowBounds, design: saved.design || c.design })
+  accountStore.patchConfig({ windowBounds: saved.windowBounds, design: saved.design || c.design })
   return true
 }
-// 서비스 종류별 사용량 웹페이지. 렌더러는 계정 ID만 보내고 주소는 여기서 정한다.
 /** 카드 우클릭 메뉴. 기본 메뉴라 작은 위젯에서도 잘리지 않는다. */
-async function showCardMenu(sender: Electron.WebContents, id: string) {
+/** 메뉴를 열 자리: 화면 좌표(CSS 픽셀)에 스케일(확대 비율)을 곱해 창 좌표로. 자리가 없으면 마우스 위치에 열린다. */
+function menuPoint(sender: Electron.WebContents, at?: { x?: unknown; y?: unknown }) {
+  const z = sender.getZoomFactor(), x = Math.round(Number(at?.x) * z), y = Math.round(Number(at?.y) * z)
+  return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : undefined
+}
+
+async function showCardMenu(sender: Electron.WebContents, id: string, at?: { x: number; y: number }) {
   const acc = accountStore.getAccounts().find(a => a.id === id)
   const win = BrowserWindow.fromWebContents(sender)
   if (!acc || !win) return
@@ -341,20 +316,20 @@ async function showCardMenu(sender: Electron.WebContents, id: string) {
   const cli = acc.launchCli || findCli(acc.provider), app = acc.launchApp || await findApp(acc.provider).catch(() => null)
   if (win.isDestroyed()) return
   const cfg = accountStore.getConfig(), usage = quotaManager?.getUsages().find(u => u.id === id)
-  const save = (patch: Partial<WidgetConfig>) => { accountStore.saveConfig({ ...accountStore.getConfig(), ...sanitizeConfigPatch(patch) }); broadcastState() }
+  const save = (patch: Partial<WidgetConfig>) => changeConfig(sanitizeConfigPatch(patch))
   const src = cfg.valueSource?.[id] || 'weekly', disp = displayOf(cfg, id)
   const accounts = accountStore.getAccounts(), index = accounts.findIndex(a => a.id === id)
   const url = servicePageUrl(id)
   Menu.buildFromTemplate([
-    { label: acc.name, enabled: false },
+    { label: accountLabel(acc), enabled: false },
     // Esc는 집중 모드를 끌 때만 쓰이므로 켜져 있을 때만 보여 준다
     { label: tr('집중 모드'), type: 'checkbox', checked: focusId === id, ...(focusId === id ? { accelerator: 'Esc', registerAccelerator: false } : {}), click: () => setFocus(id) },
     { type: 'separator' },
-    { label: tr('CLI 열기  (Ctrl+두 번 클릭)'), enabled: !!cli, click: () => { openCli(acc) } },
+    { label: tr('CLI 열기  (Ctrl+두 번 클릭)'), enabled: !!cli, click: () => { void openCli(acc) } },
     { label: tr('앱 열기  (Shift+두 번 클릭)'), enabled: !!app, click: () => { void openApp(acc) } },
     { type: 'separator' },
     { label: tr('이 서비스 통계'), click: () => openStatsWindow(id) },
-    { label: tr('새로고침'), click: () => { if (!isPreview) void quotaManager.refreshAll().then(() => broadcastState()) } },
+    { label: tr('새로고침'), click: () => { void refreshNow() } },
     ...(url ? [{ label: tr('공식 사용량 페이지 열기'), click: () => { void shell.openExternal(url) } }] : []),
     { type: 'separator' },
     { label: tr('큰 숫자 기준'), submenu: ([['weekly', tr('주간')], ['5h', trText(firstWindowLabel(usage?.primaryKind))], ['tight', tr('빠듯한 쪽')]] as const).map(([k, label]) => ({
@@ -366,13 +341,14 @@ async function showCardMenu(sender: Electron.WebContents, id: string) {
     { label: tr('뒤로 옮기기'), enabled: index < accounts.length - 1, click: () => { accountStore.reorderAccount(id, 'down'); broadcastState() } },
     { label: tr('카드 위치 고정'), type: 'checkbox', checked: !!cfg.lockCards, click: item => save({ lockCards: item.checked }) },
     { type: 'separator' },
-    { label: tr('작업 표시줄에서만 숨기기'), type: 'checkbox', visible: dockSupported, checked: !!acc.hiddenInDock, click: item => { accountStore.patchAccountDisplay(id, { hiddenInDock: item.checked }); broadcastState(); if (accountStore.getConfig().placementMode === 'docked') void updateWidgetBounds() } },
-    { label: tr('이 카드 숨기기'), click: () => { accountStore.hideAccount(id, true); broadcastState() } },
+    { label: tr('작업 표시줄에서만 숨기기'), type: 'checkbox', visible: dockSupported, checked: !!acc.hiddenInDock, click: item => { accountStore.patchAccountDisplay(id, { hiddenInDock: item.checked }); broadcastState(); relayoutDock() } },
+    { label: tr('이 카드 숨기기'), click: () => { accountStore.hideAccount(id, true); cardsChanged(); broadcastState() } },
     { type: 'separator' },
     { label: tr('서비스 설정…'), click: () => openSettingsWindow('services') },
-  ]).popup({ window: win })
+  ]).popup({ window: win, ...at })
 }
 
+/** 서비스 종류별 사용량 웹페이지. 렌더러는 계정 ID만 보내고 주소는 여기서 정한다. */
 function servicePageUrl(accountId: string) {
   const acc = accountStore.getAccounts().find(a => a.id === accountId)
   const key = `${acc?.provider || ''} ${acc?.name || ''}`.toLowerCase()
@@ -392,45 +368,45 @@ function applyClickThrough() {
   const locked = !!c.clickThrough && c.placementMode !== 'docked'
   widgetWindow.setIgnoreMouseEvents(locked, locked ? { forward: true } : undefined)
 }
-function setClickThrough(on: boolean) {
-  accountStore.saveConfig({ ...accountStore.getConfig(), clickThrough: on })
-  applyClickThrough()
-  updateTrayMenu()
-  broadcastState()
-}
+const setClickThrough = (on: boolean) => changeConfig({ clickThrough: on })
 async function toggleWidgetVisibility() {
-  if (!widgetWindow) return
   // 최소화된 창은 보이지 않으므로 숨긴 것으로 보고 다시 보인다.
-  if (widgetWindow.isVisible() && !widgetWindow.isMinimized()) {
-    widgetManuallyHidden = true
-    widgetWindow.hide()
-    hidePopup(true)
-  } else await showWidgetWindow()
+  if (widgetWindow && !widgetWindow.isDestroyed() && widgetWindow.isVisible() && !widgetWindow.isMinimized()) hideWidget('user')
+  else await showWidgetWindow()
 }
-/** 숨긴 창(또는 독)을 다시 보이고 창은 맨 앞으로 가져온다. 이미 보이면 숨기지 않는다. */
-async function showWidgetWindow() {
-  if (!widgetWindow || widgetWindow.isDestroyed()) return
-  widgetManuallyHidden = false
-  widgetHiddenForFullscreen = false
-  if (widgetWindow.isMinimized()) widgetWindow.restore()
-  if (!widgetWindow.isVisible()) { widgetWindow.show(); await updateWidgetBounds() }
-  if (accountStore.getConfig().placementMode !== 'docked') widgetWindow.moveTop()
+/** 위젯을 숨긴다. 작업 표시줄에 붙어 있었으면 그 자리의 클릭·끌기를 지켜보던 것도 멈춘다(숨은 자리를 누르면 팝업이 열리지 않게). */
+function hideWidget(why: 'user' | 'fullscreen') {
+  widgetHidden = why
+  if (interacting && !cancelPopupInteraction) void endInteraction?.()
+  TaskbarDocker.stopDockWatcher()
+  if (widgetWindow && !widgetWindow.isDestroyed()) widgetWindow.hide()
+  tips.hide()
+  hidePopup(true)
+}
+/** 숨긴 창(또는 독)을 다시 보인다. 창이 없으면 새로 만든다. front면 맨 앞으로 가져온다. 이미 보이면 그대로 둔다. */
+async function showWidgetWindow(front = true) {
+  widgetHidden = null
+  if (!widgetWindow || widgetWindow.isDestroyed()) { createWidgetWindow(); startFullscreenWatch(); return }
+  const win = widgetWindow
+  if (win.isMinimized()) win.restore()
+  if (!win.isVisible()) {
+    if (front) win.show(); else win.showInactive()
+    await updateWidgetBounds()
+  }
+  if (front && !win.isDestroyed() && accountStore.getConfig().placementMode !== 'docked') win.moveTop()
 }
 function cycleDesign() {
-  const c = accountStore.getConfig(), ids = DESIGNS.map(d => d[0])
-  const next = ids[(ids.indexOf(c.design || 'rich') + 1) % ids.length]
-  accountStore.saveConfig({ ...c, design: next })
-  rememberLayout()
-  broadcastState()
+  const ids = DESIGNS.map(d => d[0])
+  changeConfig({ design: ids[(ids.indexOf(accountStore.getConfig().design || 'rich') + 1) % ids.length] })
 }
 function registerShortcuts() {
   globalShortcut.unregisterAll()
   shortcutErrors = []
   const s = accountStore.getConfig().shortcuts || {}
   const actions: Array<[string | undefined, string, () => void]> = [
-    [s.toggle, tr('창·작업 표시줄 독 보이기/숨기기'), () => { void toggleWidgetVisibility() }],
-    [s.lock, tr('클릭 통과 잠금'), () => setClickThrough(!accountStore.getConfig().clickThrough)],
-    [s.cycle, tr('디자인 순환'), cycleDesign],
+    [s.toggle, trText(SHORTCUT_NAMES.toggle), () => { void toggleWidgetVisibility() }],
+    [s.lock, trText(SHORTCUT_NAMES.lock), () => setClickThrough(!accountStore.getConfig().clickThrough)],
+    [s.cycle, trText(SHORTCUT_NAMES.cycle), cycleDesign],
   ]
   for (const [accel, label, run] of actions) {
     if (!accel) continue
@@ -444,15 +420,18 @@ function registerShortcuts() {
 /* ---------- 설정 창: 큰 미리보기 + 조절 항목. 위젯이 작아도 편하게 편집하고, 바꾸면 위젯에도 즉시 반영된다. ---------- */
 const SETTINGS_TABS = ['design', 'display', 'services', 'alerts', 'general', 'convenience', 'accounts', 'api', 'last'] as const
 type SettingsTab = typeof SETTINGS_TABS[number]
-// 설정 창도 위젯과 같은 배경(불투명도·아크릴)을 쓰도록 테두리 없는 공통 창으로 만들고, 창 단추는 화면이 그린다.
 let aboutWindow: SurfaceWindow | null = null
 let statsWindow: SurfaceWindow | null = null
+/** 열려 있는 앱 화면 창 모두(설명·도킹 미리보기 창은 빼고). */
+const openWindows = () => [widgetWindow, popupWindow, settingsWindow, aboutWindow, statsWindow].filter((w): w is SurfaceWindow => !!w && !w.isDestroyed())
 /** 스케일(설정의 %): 창 전체 확대·축소. 작업 표시줄에 붙은 위젯은 작업 표시줄 높이에 맞춰야 하므로 늘 1. */
-const uiZoom = () => Math.max(.8, Math.min(1.5, (accountStore?.getConfig().fontScale ?? 100) / 100))
+const uiZoom = () => scaleOf(accountStore?.getConfig())
 function applyZoom() {
   const z = uiZoom(), docked = accountStore.getConfig().placementMode === 'docked'
-  const set = (w: { isDestroyed(): boolean; webContents: Electron.WebContents } | null | undefined, f: number) => { if (w && !w.isDestroyed() && Math.abs(w.webContents.getZoomFactor() - f) > .001) w.webContents.setZoomFactor(f) }
-  set(widgetWindow, docked ? 1 : z); set(popupWindow, z); set(settingsWindow, z); set(aboutWindow, z); set(statsWindow, z)
+  for (const w of openWindows()) {
+    const factor = w === widgetWindow && docked ? 1 : z
+    if (Math.abs(w.webContents.getZoomFactor() - factor) > .001) w.webContents.setZoomFactor(factor)
+  }
 }
 /** 스케일이 바뀐 비율만큼 창 크기를 바꾼다(왼쪽 위는 그대로, 화면 안으로). 작업 표시줄에 붙은 위젯은 빼고. */
 function rescaleWindows(ratio: number, skip?: SurfaceWindow | null) {
@@ -464,15 +443,15 @@ function rescaleWindows(ratio: number, skip?: SurfaceWindow | null) {
     w.setBounds(next)
     save?.(next)
   }
-  if (!docked) resize(widgetWindow, b => { accountStore.saveConfig({ ...accountStore.getConfig(), windowBounds: b }); rememberLayout() })
-  else { const wb = accountStore.getConfig().windowBounds; if (wb) accountStore.saveConfig({ ...accountStore.getConfig(), windowBounds: { ...wb, width: Math.round(wb.width * ratio), height: Math.round(wb.height * ratio) } }) }
+  if (!docked) resize(widgetWindow, b => { accountStore.patchConfig({ windowBounds: b }); rememberLayout() })
+  else { const wb = accountStore.getConfig().windowBounds; if (wb) accountStore.patchConfig({ windowBounds: { ...wb, width: Math.round(wb.width * ratio), height: Math.round(wb.height * ratio) } }) }
   const pb = accountStore.getConfig().popupBounds
   if (popupWindow && !popupWindow.isDestroyed() && popupWindow.isVisible()) resize(popupWindow, b => savePopupBounds(b))
-  else if (pb && popupWindow !== skip) accountStore.saveConfig({ ...accountStore.getConfig(), popupBounds: { ...pb, width: Math.round(pb.width * ratio), height: Math.round(pb.height * ratio) } })
+  else if (pb && popupWindow !== skip) accountStore.patchConfig({ popupBounds: { ...pb, width: Math.round(pb.width * ratio), height: Math.round(pb.height * ratio) } })
   if (settingsWindow && !settingsWindow.isDestroyed()) {
     // 최소 크기도 스케일을 따라야 줄였을 때 배치가 깨지지 않는다
     const area = screen.getDisplayMatching(settingsWindow.getBounds()).workArea
-    settingsWindow.setMinimumSize(Math.min(area.width - 40, Math.round(760 * uiZoom())), Math.min(area.height - 40, Math.round(520 * uiZoom())))
+    settingsWindow.setMinimumSize(Math.min(area.width - 40, Math.round(SETTINGS_MIN.minWidth * uiZoom())), Math.min(area.height - 40, Math.round(SETTINGS_MIN.minHeight * uiZoom())))
   }
   resize(settingsWindow); resize(aboutWindow); resize(statsWindow)
   broadcastState() // 설정 미리보기가 바뀐 위젯 크기를 따라가게
@@ -484,7 +463,7 @@ function rescaleWindows(ratio: number, skip?: SurfaceWindow | null) {
  */
 function commitGestureScale(scale: number, startScale: number, dragged: SurfaceWindow) {
   if (scale === startScale) return
-  accountStore.saveConfig({ ...accountStore.getConfig(), fontScale: scale })
+  accountStore.patchConfig({ fontScale: scale })
   rescaleWindows(scale / startScale, dragged)
   applyZoom()
 }
@@ -505,116 +484,93 @@ async function refreshLaunchers() {
   broadcastState()
 }
 
+/**
+ * 정보·통계·설정 창 공용: 위젯이 있는 화면 가운데에 띄우고 제목·모서리·배율·층을 맞춘다. 위젯과 같은 배경(불투명도·아크릴)을 쓰는
+ * 테두리 없는 창이라 창 단추는 화면이 그린다. 크기는 스케일만큼 키워 배치를 그대로 둔다.
+ */
+function createDialog(view: string, title: string, size: { width: number; height: number; minWidth?: number; minHeight?: number },
+  opts: { query?: Record<string, string>; bounds?: Electron.Rectangle; window?: Electron.BrowserWindowConstructorOptions; onClosed: (win: SurfaceWindow) => void }) {
+  const anchor = widgetWindow && !widgetWindow.isDestroyed() ? widgetWindow.getBounds() : screen.getPrimaryDisplay().bounds
+  const area = screen.getDisplayMatching(anchor).workArea, zoom = uiZoom()
+  const w = (n: number) => Math.min(area.width - 40, Math.round(n * zoom)), h = (n: number) => Math.min(area.height - 40, Math.round(n * zoom))
+  const width = w(size.width), height = h(size.height)
+  const win = new SurfaceWindow({
+    ...(opts.bounds || { x: Math.round(area.x + (area.width - width) / 2), y: Math.round(area.y + (area.height - height) / 2), width, height }),
+    ...(size.minWidth ? { minWidth: w(size.minWidth) } : {}), ...(size.minHeight ? { minHeight: h(size.minHeight) } : {}),
+    show: false, title, autoHideMenuBar: true, ...opts.window,
+    webPreferences: { preload: getPreloadPath(), nodeIntegration: false, contextIsolation: true },
+  }, currentSurfaceKind())
+  keepZoom(win)
+  win.on('page-title-updated', event => event.preventDefault())
+  win.once('ready-to-show', () => { syncDialogTopmost(); win.show(); applyWindowShape(win) })
+  win.on('focus', syncDialogTopmost)
+  win.on('resize', () => applyWindowShape(win))
+  win.on('closed', () => opts.onClosed(win))
+  loadView(win, view, opts.query)
+  return win
+}
+/** 이미 열려 있는 창이면 앞으로 가져오고 true. */
+function raise(win: SurfaceWindow | null): win is SurfaceWindow {
+  if (!win || win.isDestroyed()) return false
+  if (win.isMinimized()) win.restore()
+  win.show(); win.focus()
+  return true
+}
+
 /** '정보·업데이트' 창. 하나만 띄운다. */
-function openAboutWindow() {
+function openAboutWindow(bounds?: Electron.Rectangle) {
   // 위젯에서 열어도 위젯은 그대로 둔다. 정보 창으로 초점이 옮겨 가도 닫히지 않게 고정하고, 정보 창은 위젯 위에 띄운다(syncDialogTopmost).
   if (popupWindow && !popupWindow.isDestroyed() && popupWindow.isVisible()) { cancelHidePopup(); isPopupLocked = true }
-  if (aboutWindow && !aboutWindow.isDestroyed()) { if (aboutWindow.isMinimized()) aboutWindow.restore(); aboutWindow.show(); aboutWindow.focus(); return }
-  const anchor = widgetWindow && !widgetWindow.isDestroyed() ? widgetWindow.getBounds() : screen.getPrimaryDisplay().bounds
-  const area = screen.getDisplayMatching(anchor).workArea, width = Math.min(area.width - 40, Math.round(460 * uiZoom())), height = Math.min(Math.round(680 * uiZoom()), area.height - 40) // 스케일만큼 키워 배치를 그대로
-  const win = aboutWindow = new SurfaceWindow({
-    x: Math.round(area.x + (area.width - width) / 2), y: Math.round(area.y + (area.height - height) / 2), width, height,
-    show: false, title: tr('AI 사용량 정보'), resizable: false, maximizable: false, minimizable: false, autoHideMenuBar: true,
-    webPreferences: { preload: getPreloadPath(), nodeIntegration: false, contextIsolation: true }
-  }, currentSurfaceKind())
-  keepZoom(win)
-  win.on('page-title-updated', event => event.preventDefault())
-  win.once('ready-to-show', () => { syncDialogTopmost(); win.show(); applyWindowShape(win, 'native') })
-  win.on('focus', syncDialogTopmost)
-  win.on('closed', () => { if (aboutWindow === win) aboutWindow = null })
-  if (process.env.VITE_DEV_SERVER_URL) void win.loadURL(`${process.env.VITE_DEV_SERVER_URL}?view=about`)
-  else void win.loadFile(path.join(__dirname, '../dist/index.html'), { query: { view: 'about' } })
+  if (raise(aboutWindow)) return
+  aboutWindow = createDialog('about', tr('AI 사용량 정보'), { width: 460, height: 680 }, {
+    bounds, window: { resizable: false, maximizable: false, minimizable: false }, onClosed: win => { if (aboutWindow === win) aboutWindow = null } })
 }
 
-/** 사용량 통계 창. id를 주면 그 서비스를 앞에 보여 준다(카드 우클릭 tr('이 서비스 통계')). */
-function openStatsWindow(id?: string) {
-  if (statsWindow && !statsWindow.isDestroyed()) {
-    if (id) statsWindow.webContents.send(IPC_CHANNELS.OPEN_STATS, id)
-    if (statsWindow.isMinimized()) statsWindow.restore()
-    statsWindow.show(); statsWindow.focus()
-    return
-  }
+/** 사용량 통계 창. id를 주면 그 서비스를 앞에 보여 준다(카드 우클릭 '이 서비스 통계'). */
+function openStatsWindow(id?: string, bounds?: Electron.Rectangle) {
+  if (raise(statsWindow)) { if (id) statsWindow.webContents.send(IPC_CHANNELS.OPEN_STATS, id); return }
   hidePopup(true)
-  const anchor = widgetWindow && !widgetWindow.isDestroyed() ? widgetWindow.getBounds() : screen.getPrimaryDisplay().bounds
-  const area = screen.getDisplayMatching(anchor).workArea
-  const width = Math.min(area.width - 40, Math.round(820 * uiZoom())), height = Math.min(area.height - 40, Math.round(640 * uiZoom()))
-  const win = statsWindow = new SurfaceWindow({
-    x: Math.round(area.x + (area.width - width) / 2), y: Math.round(area.y + (area.height - height) / 2), width, height,
-    minWidth: Math.min(area.width - 40, Math.round(420 * uiZoom())), minHeight: Math.min(area.height - 40, Math.round(360 * uiZoom())),
-    show: false, title: tr('AI 사용량 통계'), autoHideMenuBar: true,
-    webPreferences: { preload: getPreloadPath(), nodeIntegration: false, contextIsolation: true }
-  }, currentSurfaceKind())
-  keepZoom(win)
-  win.on('page-title-updated', event => event.preventDefault())
-  win.once('ready-to-show', () => { syncDialogTopmost(); win.show(); applyWindowShape(win, 'native') })
-  win.on('focus', syncDialogTopmost)
-  win.on('resize', () => { if (!win.isDestroyed()) applyWindowShape(win, win.isMaximized() ? 0 : 'native') })
-  win.on('closed', () => { if (statsWindow === win) statsWindow = null })
-  const query = { view: 'stats', ...(id ? { id } : {}) }
-  if (process.env.VITE_DEV_SERVER_URL) void win.loadURL(`${process.env.VITE_DEV_SERVER_URL}?${new URLSearchParams(query)}`)
-  else void win.loadFile(path.join(__dirname, '../dist/index.html'), { query })
+  statsWindow = createDialog('stats', tr('AI 사용량 통계'), { width: 820, height: 640, minWidth: 420, minHeight: 360 }, {
+    bounds, query: id ? { id } : {}, onClosed: win => { if (statsWindow === win) statsWindow = null } })
 }
 
+const SETTINGS_MIN = { minWidth: 760, minHeight: 520 }
 function openSettingsWindow(tab: SettingsTab = 'design', bounds?: Electron.Rectangle) {
   void refreshLaunchers()
   if (!SETTINGS_TABS.includes(tab)) tab = 'design'
-  if (settingsWindow && !settingsWindow.isDestroyed()) {
-    settingsWindow.webContents.send(IPC_CHANNELS.SETTINGS_TAB, tab)
-    if (settingsWindow.isMinimized()) settingsWindow.restore()
-    settingsWindow.show(); settingsWindow.focus()
-    return
-  }
+  if (raise(settingsWindow)) { settingsWindow.webContents.send(IPC_CHANNELS.SETTINGS_TAB, tab); return }
   hidePopup(true)
-  const anchor = widgetWindow && !widgetWindow.isDestroyed() ? widgetWindow.getBounds() : screen.getPrimaryDisplay().bounds
-  const area = screen.getDisplayMatching(anchor).workArea
-  const width = Math.min(Math.round(1120 * uiZoom()), area.width - 40), height = Math.min(Math.round(680 * uiZoom()), area.height - 40) // 스케일만큼 키워 배치를 그대로
-  const win = settingsWindow = new SurfaceWindow({
-    ...(bounds || { x: Math.round(area.x + (area.width - width) / 2), y: Math.round(area.y + (area.height - height) / 2), width, height }),
-    minWidth: Math.min(area.width - 40, Math.round(760 * uiZoom())), minHeight: Math.min(area.height - 40, Math.round(520 * uiZoom())), show: false, title: tr('AI 사용량 설정'), resizable: true, maximizable: true, autoHideMenuBar: true,
-    webPreferences: { preload: getPreloadPath(), nodeIntegration: false, contextIsolation: true }
-  }, currentSurfaceKind())
-  keepZoom(win)
-  win.on('page-title-updated', event => event.preventDefault())
-  win.once('ready-to-show', () => { syncDialogTopmost(); win.show(); applyWindowShape(win, 'native') })
-  win.on('focus', syncDialogTopmost)
-  win.on('closed', () => { if (settingsWindow === win) settingsWindow = null })
-  if (process.env.VITE_DEV_SERVER_URL) void settingsWindow.loadURL(`${process.env.VITE_DEV_SERVER_URL}?view=settings&tab=${tab}`)
-  else void settingsWindow.loadFile(path.join(__dirname, '../dist/index.html'), { query: { view: 'settings', tab } })
+  settingsWindow = createDialog('settings', tr('AI 사용량 설정'), { width: 1120, height: 680, ...SETTINGS_MIN }, {
+    bounds, query: { tab }, onClosed: win => { if (settingsWindow === win) settingsWindow = null } })
 }
 
-const shapeKeys=new WeakMap<BrowserWindow,string>()
-// 'native'은 Windows 11 DWM 둥근 모서리. setShape는 웹 내용만 자르고 아크릴 backdrop은 사각형으로 남기므로
-// 아크릴 창은 DWM 모서리(8px)를 쓰고 CSS 반경도 같은 값으로 맞춘다.
-function applyWindowShape(win: BrowserWindow, radius: number | 'native') {
-  if(process.platform!=='win32' || win.isDestroyed()) return
-  const [width,height]=win.getSize()
-  const key=radius==='native' ? 'native' : `${width}:${height}:${radius}`
-  if(shapeKeys.get(win)===key) return
+const shapeKeys = new WeakMap<BrowserWindow, string>()
+/**
+ * 창 모양을 맞춘다. 보통 창은 Windows 11의 둥근 모서리(setShape는 웹 내용만 자르고 아크릴은 사각형으로 남기므로 쓰지 않는다. CSS 반경도 같은 8px),
+ * 최대화한 창은 네모, 작업 표시줄에 붙은 위젯은 작업 표시줄 높이만큼만 보이게 자른다.
+ */
+function applyWindowShape(win: BrowserWindow) {
+  if (process.platform !== 'win32' || win.isDestroyed()) return
+  const kind = win === widgetWindow && accountStore.getConfig().placementMode === 'docked' ? 'dock' : win.isMaximized() ? 'square' : 'round'
+  const [width, height] = win.getSize()
+  const key = kind === 'dock' ? `dock:${width}:${height}` : kind
+  if (shapeKeys.get(win) === key) return
   // setShape는 그 자리에서 resize 이벤트를 다시 일으키므로 먼저 기록해 재귀 호출을 막는다.
-  shapeKeys.set(win,key)
-  if(radius==='native') {
-    win.setShape([])
-    TaskbarDocker.setCornerPreference(win,'round')
-  } else {
-    const dockHeight=radius===0 ? getTaskbarInfo(screen.getDisplayMatching(win.getBounds())).taskbarHeight : height
-    win.setShape(radius>0 ? roundedWindowShape(width,height,radius) : [{x:0,y:0,width,height:dockHeight}])
-    if(radius===0) TaskbarDocker.setCornerPreference(win,'none')
-  }
+  shapeKeys.set(win, key)
+  win.setShape(kind === 'dock' ? [{ x: 0, y: 0, width, height: getTaskbarInfo(screen.getDisplayMatching(win.getBounds())).taskbarHeight }] : [])
+  TaskbarDocker.setCornerPreference(win, kind === 'round' ? 'round' : 'none')
 }
 
 const currentSurfaceKind = () => surfaceKind(accountStore.getConfig(), acrylicSupported)
 
-// 창 모양·아크릴 유지를 다시 맞춘다. 배경 종류(흐림 가능/흐림 없는 투명)가 바뀌었으면 창을 다시 만든다.
+/** 테마·창 모양·아크릴을 다시 맞춘다. 배경 종류(흐림 가능/흐림 없는 투명)가 바뀌었으면 창을 다시 만든다. */
 function applySurface() {
-  const config=accountStore.getConfig()
-  nativeTheme.themeSource=config.appearance || 'dark'
-  const kind=currentSurfaceKind()
-  if([widgetWindow,popupWindow,settingsWindow].some(w=>w && !w.isDestroyed() && w.kind!==kind)) { scheduleSurfaceRebuild(); return }
-  for(const win of [widgetWindow,popupWindow]) {
-    if(!win || win.isDestroyed()) continue
-    // CSS만 둥글게 하면 DWM 아크릴은 사각형으로 남는다. 실제 그리기·히트 테스트 영역도 맞춘다.
+  nativeTheme.themeSource = appearanceOf(accountStore.getConfig())
+  const kind = currentSurfaceKind()
+  if (openWindows().some(w => w.kind !== kind)) { scheduleSurfaceRebuild(); return }
+  for (const win of openWindows()) {
     shapeKeys.delete(win)
-    applyWindowShape(win,win===widgetWindow && config.placementMode==='docked' ? 0 : 'native')
+    applyWindowShape(win)
     win.keepBackdrop()
   }
 }
@@ -623,35 +579,38 @@ function applySurface() {
 let surfaceRebuildTimer: NodeJS.Timeout | undefined
 function scheduleSurfaceRebuild() {
   clearTimeout(surfaceRebuildTimer)
-  surfaceRebuildTimer=setTimeout(rebuildSurfaces,450)
+  surfaceRebuildTimer = setTimeout(rebuildSurfaces, 450)
 }
 function rebuildSurfaces() {
-  if(interacting) { scheduleSurfaceRebuild(); return }
-  const kind=currentSurfaceKind()
-  if(widgetWindow && !widgetWindow.isDestroyed() && widgetWindow.kind!==kind) {
-    const old=widgetWindow
-    if(accountStore.getConfig().placementMode==='floating') accountStore.saveConfig({ ...accountStore.getConfig(), windowBounds: old.getBounds() })
+  if (interacting) { scheduleSurfaceRebuild(); return }
+  const kind = currentSurfaceKind()
+  const stale = (win: SurfaceWindow | null): win is SurfaceWindow => !!win && !win.isDestroyed() && win.kind !== kind
+  if (stale(widgetWindow)) {
+    const old = widgetWindow
+    if (accountStore.getConfig().placementMode === 'floating') accountStore.patchConfig({ windowBounds: old.getBounds() })
     TaskbarDocker.stopDockWatcher()
     TaskbarDocker.stopStayTop()
-    widgetWindow=null
+    widgetWindow = null
     old.destroy()
     createWidgetWindow()
     startFullscreenWatch()
   }
-  if(popupWindow && !popupWindow.isDestroyed() && popupWindow.kind!==kind) {
+  if (stale(popupWindow)) {
     hidePopup(true)
-    const old=popupWindow
-    popupWindow=null
+    const old = popupWindow
+    popupWindow = null
     old.destroy()
-    createPopupWindow()
+    if (accountStore.getConfig().placementMode === 'docked') createPopupWindow()
   }
-  if(settingsWindow && !settingsWindow.isDestroyed() && settingsWindow.kind!==kind) {
-    const old=settingsWindow, bounds=old.getNormalBounds()
-    settingsWindow=null
+  if (stale(aboutWindow)) { const old = aboutWindow, b = old.getBounds(); aboutWindow = null; old.destroy(); openAboutWindow(b) }
+  if (stale(statsWindow)) { const old = statsWindow, b = old.getNormalBounds(); statsWindow = null; old.destroy(); openStatsWindow(undefined, b) }
+  if (stale(settingsWindow)) {
+    const old = settingsWindow, b = old.getNormalBounds()
+    settingsWindow = null
     // 보던 탭을 그대로 연다(배경을 바꾸려고 디자인 탭이 아닌 곳에서 바꿨을 수 있다).
-    void old.webContents.executeJavaScript(`document.querySelector('[role=tab][aria-selected=true]')?.dataset.tab||''`).catch(()=>'').then((tab: string) => {
+    void old.webContents.executeJavaScript(`document.querySelector('[role=tab][aria-selected=true]')?.dataset.tab||''`).catch(() => '').then((tab: string) => {
       old.destroy()
-      openSettingsWindow((SETTINGS_TABS as readonly string[]).includes(tab) ? tab as SettingsTab : 'design',bounds)
+      openSettingsWindow((SETTINGS_TABS as readonly string[]).includes(tab) ? tab as SettingsTab : 'design', b)
     })
   }
 }
@@ -695,7 +654,8 @@ function syncDialogTopmost() {
 
 // 레이아웃(dock/undock/setBounds)은 동시 실행 시 서로의 HWND 상태를 덮어쓰므로 직렬 큐로 실행
 let layoutQueue: Promise<void> = Promise.resolve()
-let dockRepairPending = false
+/** 방금 사용자가 작업 표시줄에 붙이라고 했는지. 이때 실패하면 곧바로 창으로 돌려놓는다. */
+let dockRequested = false
 let dockRepairTimes: number[] = []
 let dockRetryTimer: ReturnType<typeof setTimeout> | undefined
 let dockRetryCount = 0
@@ -713,7 +673,7 @@ async function layoutWidget() {
   const isFloating = config.placementMode === 'floating'
 
   if (isFloating) {
-    dockRepairPending = false
+    clearTimeout(dockRetryTimer)
     TaskbarDocker.stopDockWatcher()
     widgetWindow.setMinimumSize(MIN_WINDOW_SIZE.width, MIN_WINDOW_SIZE.height)
     widgetWindow.setResizable(false)
@@ -724,6 +684,9 @@ async function layoutWidget() {
     return
   }
 
+  // 숨겨 둔 동안에는 붙이지 않는다(보조 프로그램이 붙이면서 창을 다시 보이게 한다). 다시 보일 때 붙인다.
+  if (widgetHidden) return
+  const win = widgetWindow
   widgetWindow.setMinimumSize(1, 1)
   widgetWindow.setResizable(false)
 
@@ -732,10 +695,11 @@ async function layoutWidget() {
 
   // 네이티브 작업표시줄 도킹 실행 (실제 위젯 높이 currentWidgetHeight 전달)
   const res = await TaskbarDocker.dockWindow(widgetWindow, config, currentWidgetWidth, currentWidgetHeight)
+  if (win.isDestroyed() || widgetWindow !== win) return
   if (res.success) {
-    dockRepairPending = false
     dockRetryCount = 0
     clearTimeout(dockRetryTimer)
+    if (widgetHidden) { win.hide(); return } // 붙이는 사이에 숨겼다
     TaskbarDocker.startDockWatcher(
       widgetWindow,
       () => handleDockedWidgetClick(),
@@ -748,26 +712,26 @@ async function layoutWidget() {
           console.warn('[Main] Dock keeps getting lost; retrying in 30s')
           TaskbarDocker.stopDockWatcher()
           clearTimeout(dockRetryTimer)
-          dockRetryTimer = setTimeout(() => { dockRepairTimes = []; dockRepairPending = true; void updateWidgetBounds() }, 30000)
+          dockRetryTimer = setTimeout(() => { dockRepairTimes = []; void updateWidgetBounds() }, 30000)
           return
         }
         console.log('[Main] Explorer restart or dock lost detected, re-docking widget...')
-        dockRepairPending = true
-        updateWidgetBounds()
+        void updateWidgetBounds()
       },
-      () => { void beginWindowInteraction('move') }
+      () => { void beginWindowInteraction('move') },
+      setTaskbarLight
     )
-  } else if (dockRepairPending && dockRetryCount < 20) {
-    // Explorer 재시작 직후에는 작업표시줄이 아직 없을 수 있으므로 복구 중일 때만 재시도. 여러 곳에서 불려도 예약은 하나만, 1분까지.
+  } else if (!dockRequested && !res.unavailable) {
+    // 로그인 직후나 탐색기가 다시 시작될 때는 작업 표시줄이 아직 없을 수 있다. '작업 표시줄에 붙이기' 설정은 그대로 두고
+    // 처음 1분은 3초마다, 그 뒤로는 30초마다 다시 붙여 본다(예약은 하나만).
     dockRetryCount++
     clearTimeout(dockRetryTimer)
-    dockRetryTimer = setTimeout(() => updateWidgetBounds(), 3000)
+    dockRetryTimer = setTimeout(() => void updateWidgetBounds(), dockRetryCount <= 20 ? 3000 : 30000)
   } else {
-    dockRepairPending = false
     dockRetryCount = 0
     console.warn('[Window] Dock unavailable, restoring floating window:', res.error)
     await TaskbarDocker.undockWindow(widgetWindow)
-    accountStore.saveConfig({ ...accountStore.getConfig(), placementMode: 'floating' })
+    accountStore.patchConfig({ placementMode: 'floating' })
     widgetWindow.setMinimumSize(MIN_WINDOW_SIZE.width, MIN_WINDOW_SIZE.height)
     widgetWindow.setResizable(false)
     widgetWindow.setBounds(floatingBounds(accountStore.getConfig()))
@@ -779,7 +743,7 @@ async function layoutWidget() {
 function createWidgetWindow() {
   const config = accountStore.getConfig()
   const isFloating = config.placementMode === 'floating'
-  const initialBounds = isFloating ? floatingBounds(config) : { ...TaskbarDocker.calculatePosition(config, currentWidgetWidth, currentWidgetHeight), width: currentWidgetWidth, height: currentWidgetHeight }
+  const initialBounds = isFloating ? floatingBounds(config) : { ...calculateWidgetPosition(config, currentWidgetWidth, currentWidgetHeight), width: currentWidgetWidth, height: currentWidgetHeight }
   const { x, y } = initialBounds
   currentWidgetWidth = initialBounds.width
   currentWidgetHeight = initialBounds.height
@@ -827,30 +791,36 @@ function createWidgetWindow() {
     console.log('[WidgetWindow Console]:', msg)
   })
 
-  widgetWindow.once('ready-to-show', async () => {
-    widgetWindow?.showInactive()
+  win.once('ready-to-show', async () => {
+    if (!widgetHidden) win.showInactive()
     await updateWidgetBounds()
-    if (widgetWindow) {
-      applyWindowTopmost(accountStore.getConfig())
-      applySurface()
-      applyClickThrough()
-    }
-    // 첫 드래그에서 안내 창 생성·로드가 끊김을 만들지 않도록 유휴 시간에 미리 만든다.
-    setTimeout(() => { if (!interacting) showDockPreview(false, undefined, true); void ensureTipWindow() }, 1500)
+    if (win.isDestroyed()) return
+    applyWindowTopmost(accountStore.getConfig())
+    applySurface()
+    applyClickThrough()
+    // 첫 드래그·첫 설명에서 창 생성·로드로 끊기지 않도록 유휴 시간에 미리 만든다.
+    setTimeout(() => { if (dockSupported && !interacting) showDockPreview(false, undefined, true); void tips.prepare() }, 1500)
   })
+  loadView(win, 'widget')
 
-  if (process.env.VITE_DEV_SERVER_URL) {
-    widgetWindow.loadURL(`${process.env.VITE_DEV_SERVER_URL}#view=widget`)
-  } else {
-    widgetWindow.loadFile(path.join(__dirname, '../dist/index.html'), { hash: 'view=widget', query: { view: 'widget' } })
-  }
-
-  widgetWindow.on('closed', () => {
-    if (widgetWindow === win) widgetWindow = null
+  // Alt+F4 등으로 닫으면 끝내지 않고 숨긴다(트레이에 남아 있고, 창이 사라지면 되살릴 곳이 없다).
+  win.on('close', event => { if (!quitting) { event.preventDefault(); hideWidget('user') } })
+  win.on('closed', () => {
+    if (widgetWindow !== win) return
+    widgetWindow = null
+    // 탐색기가 죽으면 작업 표시줄에 붙어 있던 창도 함께 없어진다. 앱을 끝내는 중이 아니면 다시 만든다.
+    if (!quitting) setTimeout(() => { if (!quitting && !widgetWindow) { createWidgetWindow(); startFullscreenWatch() } }, 1000)
   })
-  widgetWindow.on('resized', saveFloatingBounds)
-  widgetWindow.on('moved', saveFloatingBounds)
-  widgetWindow.on('resize',()=>{if(widgetWindow)applyWindowShape(widgetWindow,accountStore.getConfig().placementMode==='docked'?0:'native')})
+  win.on('session-end', flushAll) // Windows가 꺼질 때는 before-quit이 오지 않는다
+  win.on('resized', saveFloatingBounds)
+  win.on('moved', saveFloatingBounds)
+  win.on('resize', () => applyWindowShape(win))
+}
+/** 미뤄 둔 저장(설정·사용 기록·알림 기록)을 바로 한다. */
+function flushAll() {
+  accountStore?.flush()
+  history?.flush()
+  notifier?.flush()
 }
 
 function floatingBounds(config: WidgetConfig) {
@@ -871,19 +841,17 @@ function saveFloatingBounds() {
   clearTimeout(boundsSaveTimer)
   boundsSaveTimer = setTimeout(() => {
     if (!interacting && widgetWindow && !widgetWindow.isDestroyed() && accountStore.getConfig().placementMode === 'floating') {
-      accountStore.saveConfig({ ...accountStore.getConfig(), windowBounds: widgetWindow.getBounds() })
+      accountStore.patchConfig({ windowBounds: widgetWindow.getBounds() })
       rememberLayout()
     }
   }, 180)
 }
 
-function dockWidth() {
-  const state=getAppState()
-  const n = state.focus ? 1 : visibleUsages(state.usages,state.accounts,state.config,true).length
-  return Math.max(80,24+136*n)
-}
+/** 작업 표시줄에 붙었을 때의 너비(카드 수에 따라). */
+const dockWidth = () => Math.max(80, 24 + 136 * cardMetrics(true).count)
+/** 작업 표시줄에 붙어 있으면 카드 수에 맞게 자리를 다시 잡는다. */
+function relayoutDock() { if (accountStore.getConfig().placementMode === 'docked') void updateWidgetBounds() }
 
-/** 마우스를 놓으면 위젯이 들어갈 작업표시줄 자리. 미리보기와 실제 도킹이 같은 계산을 쓴다. */
 // 모니터마다 작업표시줄에서 쓸 수 있는 오른쪽 끝(알림 영역·시계 왼쪽, DIP). 실제로 붙을 때 보조 프로그램이 그 왼쪽에서 멈추므로
 // 미리보기도 같은 자리에서 멈춰야 놓은 뒤 위치가 튀지 않는다. 끌기를 시작할 때마다 새로 읽는다(트레이 아이콘 수가 바뀔 수 있음).
 const usableRightByDisplay = new Map<number, number>()
@@ -895,6 +863,7 @@ function dockRight(display: Electron.Display) {
   return tray !== undefined && tray > display.bounds.x && tray <= edge ? tray : edge
 }
 
+/** 마우스를 놓으면 위젯이 들어갈 작업표시줄 자리. 미리보기와 실제 도킹이 같은 계산을 쓴다. */
 function dockSlot(p: {x:number;y:number}, width = dockWidth()) {
   const display = screen.getDisplayNearestPoint(p)
   const height = getTaskbarInfo(display).taskbarHeight
@@ -920,8 +889,7 @@ function showDockPreview(visible: boolean, point?: {x:number;y:number}, preload 
       dockGhost?.webContents.send(IPC_CHANNELS.STATE_CHANGED, getAppState())
       if (dockPreviewVisible) { dockGhost?.showInactive(); replayDockPreviewEnter() }
     })
-    if (process.env.VITE_DEV_SERVER_URL) void dockGhost.loadURL(`${process.env.VITE_DEV_SERVER_URL}?view=dock-preview&dockHeight=${rect.height}`)
-    else void dockGhost.loadFile(path.join(__dirname, '../dist/index.html'), { query: { view: 'dock-preview', dockHeight: String(rect.height) } })
+    loadView(dockGhost, 'dock-preview', { dockHeight: String(rect.height) })
   }
   dockGhost.setBounds(rect)
   if (visible && !dockPreviewVisible) {
@@ -958,35 +926,40 @@ async function animateIntoSlot(win: SurfaceWindow, to: Electron.Rectangle, ms = 
 
 /** floatBounds: 도킹할 때 기억해 둘 자유 창 위치·크기(빨려드는 애니메이션으로 창이 줄어든 상태가 저장되지 않도록). */
 async function setPlacement(mode: 'floating' | 'docked', floatBounds?: Electron.Rectangle) {
-  if (!widgetWindow || widgetWindow.isDestroyed()) return
-  setTimeout(applyZoom, 0) // 작업 표시줄에 붙으면 1배, 창이 되면 스케일대로
-  if (mode === 'docked' && !dockSupported) return
-  const previous = accountStore.getConfig()
-  if (previous.placementMode === mode) return
+  const win = widgetWindow
+  if (!win || win.isDestroyed() || (mode === 'docked' && !dockSupported) || accountStore.getConfig().placementMode === mode) return
+  // 숨겨 둔 채로 바꾸면 결과가 보이게 다시 띄운다.
+  if (widgetHidden) { widgetHidden = null; win.showInactive() }
   if (mode === 'floating') {
-    clearTimeout(dockRetryTimer); dockRepairPending = false
+    clearTimeout(dockRetryTimer)
     TaskbarDocker.stopDockWatcher()
-    const detached = await TaskbarDocker.undockWindow(widgetWindow)
+    const detached = await TaskbarDocker.undockWindow(win)
     if (!detached) throw new Error(msg('작업표시줄에서 창을 분리하지 못했습니다.'))
+    if (win.isDestroyed()) return
     // 작업표시줄 자식에서 떼어 내면 Chromium이 마우스 입력을 더 받지 못하는 경우가 있다(실측: 위로 끌어 창으로 바꾼 뒤 제목줄·카드가 반응 없음).
     // 창을 한 번 숨겼다 다시 보이면 입력 경로가 되살아난다.
-    widgetWindow.hide()
-    widgetWindow.showInactive()
+    win.hide()
+    win.showInactive()
+    accountStore.patchConfig({ placementMode: mode })
   } else {
     clearTimeout(boundsSaveTimer)
-    if (previous.placementMode === 'floating') previous.windowBounds = floatBounds || widgetWindow.getBounds()
+    const windowBounds = floatBounds || win.getBounds()
     TaskbarDocker.stopStayTop()
-    widgetWindow.setAlwaysOnTop(false)
+    win.setAlwaysOnTop(false)
     currentWidgetWidth = dockWidth()
-    currentWidgetHeight = Math.min(44, getTaskbarInfo(screen.getDisplayMatching(widgetWindow.getBounds())).taskbarHeight)
+    currentWidgetHeight = Math.min(44, getTaskbarInfo(screen.getDisplayMatching(win.getBounds())).taskbarHeight)
+    accountStore.patchConfig({ placementMode: mode, windowBounds })
+    dockRequested = true
   }
-  accountStore.saveConfig({ ...previous, placementMode: mode })
-  await updateWidgetBounds()
+  applyZoom() // 작업 표시줄에 붙으면 1배, 창이 되면 스케일대로
+  try { await updateWidgetBounds() } finally { dockRequested = false }
   applyWindowTopmost(accountStore.getConfig())
   applySurface()
   applyClickThrough()
   updateTrayMenu()
   hidePopup(true)
+  // 상세 팝업은 작업 표시줄에서 쓰는 창이라 붙인 뒤에 미리 만들어 둔다.
+  if (accountStore.getConfig().placementMode === 'docked' && !popupWindow) createPopupWindow()
   broadcastState()
 }
 
@@ -994,6 +967,23 @@ async function setPlacement(mode: 'floating' | 'docked', floatBounds?: Electron.
 // 버튼 놓음도 둘 다 감시해 먼저 오는 쪽으로 끝낸다. 렌더러만 믿으면 포인터 잡기가 풀리거나 커서가 작업표시줄 위로 갈 때
 // 이동·놓음 신호가 끊겨, 미리보기가 안 뜨거나 놓아도 도킹되지 않는 일이 있었다.
 let interactionMove: ((p: {x:number;y:number}) => void) | null = null
+/** 팝업을 끄는 중에 팝업이 닫히면 처음 크기·배율로 되돌리고 끝낸다. */
+let cancelPopupInteraction: (() => void) | null = null
+const GESTURES = /^(move|resize-(n|s|e|w|ne|nw|se|sw)|scale-(ne|nw|se|sw))$/
+/** 렌더러가 보낸 시작 좌표. 이상하면 지금 커서 자리. */
+const gestureOrigin = (p?: { x: number; y: number }) => p && Number.isFinite(p.x) && Number.isFinite(p.y) ? { x: Math.round(p.x), y: Math.round(p.y) } : screen.getCursorScreenPoint()
+/** 크기·스케일 끌기(위젯·팝업 공용). apply에 처음 자리에서 움직인 거리를 주면 창을 그만큼 바꾼다. scale은 지금 배율(%). */
+function sizeGesture(win: BrowserWindow, kind: string, start: Electron.Rectangle, minHeight: (width: number) => number) {
+  const startScale = Math.round(uiZoom() * 100), edge = kind.slice(kind.indexOf('-') + 1), scaling = kind.startsWith('scale-')
+  const g = { startScale, scale: startScale, scaling, apply(dx: number, dy: number) {
+    if (!scaling) { win.setBounds(resizeGesture(start, edge, dx, dy, minHeight)); return }
+    // 창을 비율 그대로 키우고 줄이며, 같은 비율로 화면 배율을 바꾼다(놓으면 스케일로 저장).
+    const next = scaleGesture(start, edge as ScaleCorner, dx, dy, startScale)
+    win.setBounds(next.bounds)
+    if (next.scale !== g.scale) { g.scale = next.scale; win.webContents.setZoomFactor(next.scale / 100) }
+  } }
+  return g
+}
 /** 작업표시줄 안 끌기에서 창으로 바뀌는 높이: 작업표시줄 위쪽 경계에서 이만큼 올라가면 창이 된다. */
 const SLIDE_ESCAPE_PX = 40
 
@@ -1016,28 +1006,24 @@ function dragMove(win: BrowserWindow, x: number, y: number, size: { width: numbe
 }
 
 async function beginWindowInteraction(kind: string, pointerOrigin?: {x:number;y:number}, rendererDriven = false) {
-  if (interacting || !widgetWindow || widgetWindow.isDestroyed() || !/^(move|resize-(n|s|e|w|ne|nw|se|sw)|scale-(ne|nw|se|sw))$/.test(kind)) return
+  if (interacting || !widgetWindow || widgetWindow.isDestroyed() || !GESTURES.test(kind)) return
   const startedDocked = accountStore.getConfig().placementMode === 'docked'
   // 스케일 끌기는 자유 창에서만(작업 표시줄에 붙은 위젯은 작업 표시줄 높이를 따라야 한다).
   if (startedDocked && kind.startsWith('scale-')) return
   interacting = true
   const win = widgetWindow
-  const startScale = Math.round(uiZoom() * 100)
-  let liveScale = startScale
   let leftDockArea = !startedDocked
   refreshUsableRight()
   hidePopup(true)
-  hideTip()
+  tips.hide()
   // UIA 클라이언트(접근성 도구 등)가 켜진 PC에서는 활성 창의 접근성 트리를 주기적으로 읽어 UI 스레드가 50~70ms씩 멈춘다.
   // 끌기 위한 클릭으로 위젯이 활성화되면 그 멈춤이 이동 끊김으로 보이므로 제스처 동안 활성 상태를 내려놓는다.
   if (win.isFocused()) win.blur()
-  let origin = pointerOrigin && Number.isFinite(pointerOrigin.x) && Number.isFinite(pointerOrigin.y)
-    ? { x: Math.round(pointerOrigin.x), y: Math.round(pointerOrigin.y) } : screen.getCursorScreenPoint()
+  let origin = gestureOrigin(pointerOrigin)
   try {
     const ghostWidth = dockWidth()
-    // 집중 모드는 늘 카드 한 장으로 본다(창을 한 장 크기까지 줄일 수 있게).
-    const shown = getAppState(), cardCount = shown.focus ? 1 : Math.max(1, visibleUsages(shown.usages, shown.accounts, shown.config).length), cardGap = Math.max(4, Math.min(16, shown.config.cardGap ?? 6))
     let start = win.getBounds()
+    const sizing = kind === 'move' ? null : sizeGesture(win, kind, start, cardMetrics().minHeight)
     let last = origin
     let moved = false
     const displays = screen.getAllDisplays()
@@ -1090,26 +1076,7 @@ async function beginWindowInteraction(kind: string, pointerOrigin?: {x:number;y:
       last = p
       const dx = p.x - origin.x, dy = p.y - origin.y
       moved ||= Math.abs(dx) + Math.abs(dy) > 5
-      if (kind.startsWith('scale-')) {
-        // 창을 비율 그대로 키우고 줄이며, 같은 비율로 화면 배율을 바꾼다(놓으면 스케일로 저장).
-        const g = scaleGesture(start, kind.slice(6) as ScaleCorner, dx, dy, startScale)
-        win.setBounds(g.bounds)
-        if (g.scale !== liveScale) { liveScale = g.scale; win.webContents.setZoomFactor(g.scale / 100) }
-        return
-      }
-      if (kind !== 'move') {
-        const edge = kind.slice(7)
-        let { x, y, width, height } = start
-        if (edge.includes('e')) width = Math.max(MIN_WINDOW_SIZE.width, start.width + dx)
-        if (edge.includes('w')) { width = Math.max(MIN_WINDOW_SIZE.width, start.width - dx); x = start.x + start.width - width }
-        // 최소 높이는 지금 너비에서 보이는 카드가 모두 들어가는 높이(서비스가 하나면 카드 한 장 높이).
-        const minH = Math.round(minWindowHeight(width / uiZoom(), cardCount, cardGap, !!accountStore.getConfig().hideHeader) * uiZoom())
-        if (edge.includes('s')) height = Math.max(minH, start.height + dy)
-        if (edge.includes('n')) { height = Math.max(minH, start.height - dy); y = start.y + start.height - height }
-        if (!edge.includes('s') && !edge.includes('n')) height = Math.max(minH, height)
-        win.setBounds({ x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) })
-        return
-      }
+      if (sizing) { sizing.apply(dx, dy); return }
       if (mode === 'converting') return
       if (mode === 'slide' && slide) {
         if (p.y < slide.top - SLIDE_ESCAPE_PX) { void toFloat(p).catch(err => console.error('[Window] Undock during drag failed:', err)); return }
@@ -1137,7 +1104,7 @@ async function beginWindowInteraction(kind: string, pointerOrigin?: {x:number;y:
       if (mode === 'slide' && slide) {
         // 작업표시줄 안에서 놓으면 그 자리를 기억한다.
         while (slideBusy) await new Promise(r => setTimeout(r, 5))
-        accountStore.saveConfig({ ...accountStore.getConfig(), alignment: 'left', offsetPx: slide.offset, verticalOffsetPx: 0 })
+        accountStore.patchConfig({ alignment: 'left', offsetPx: slide.offset, verticalOffsetPx: 0 })
         broadcastState()
         return
       }
@@ -1145,10 +1112,9 @@ async function beginWindowInteraction(kind: string, pointerOrigin?: {x:number;y:
       const willDock = dockSupported && kind === 'move' && moved && leftDockArea && isDockTarget(last, display.bounds, display.workArea)
       if (willDock) {
         const { rect } = dockSlot(last, ghostWidth)
-        const config = accountStore.getConfig()
         const safe = fitWindow(win.getBounds(), display.workArea)
         // setPlacement가 저장하는 마지막 자유 창 좌표는 끌기 전처럼 화면 안의 크기·위치로 남긴다.
-        accountStore.saveConfig({ ...config, windowBounds: safe, alignment: 'left', offsetPx: rect.x - display.bounds.x, verticalOffsetPx: 0 })
+        accountStore.patchConfig({ windowBounds: safe, alignment: 'left', offsetPx: rect.x - display.bounds.x, verticalOffsetPx: 0 })
         await animateIntoSlot(win, rect)
         // 반투명(layered) 상태로는 작업표시줄 자식이 되지 못하므로 도킹 전에 되돌린다. 그 순간 줄어든 창이 비치지 않게 잠깐 숨긴다
         // (자리는 그대로 두어 도킹할 모니터가 바뀌지 않게 하고, 도킹 명령이 다시 보이게 한다).
@@ -1166,20 +1132,23 @@ async function beginWindowInteraction(kind: string, pointerOrigin?: {x:number;y:
         const now = win.getBounds()
         const bounds = fitWindow(kind === 'move' ? { ...now, width: start.width, height: start.height } : now, display.workArea)
         win.setBounds(bounds)
-        accountStore.saveConfig({ ...accountStore.getConfig(), windowBounds: bounds })
+        accountStore.patchConfig({ windowBounds: bounds })
         rememberLayout()
-        if (kind.startsWith('scale-')) commitGestureScale(liveScale, startScale, win)
+        if (sizing?.scaling) commitGestureScale(sizing.scale, sizing.startScale, win)
         // 끄는 동안 내려놓았던 키보드 포커스를 돌려준다(제목줄을 누른 뒤 숫자키·Esc가 다른 창으로 가지 않게).
-        if (!win.isDestroyed() && !accountStore.getConfig().clickThrough) win.focus()
+        if (!win.isDestroyed() && win.isVisible() && !accountStore.getConfig().clickThrough) win.focus()
       }
     }
     endInteraction = finish
     // 렌더러가 좌표를 보내는 자유 창 제스처도 보조 프로그램의 실제 커서 좌표·버튼 놓음을 함께 받는다.
     // 커서가 작업표시줄 위로 들어가면 렌더러는 이동을 더 받지 못해(실측) 도킹 미리보기가 뜨지 않는 일이 있었다.
     if (rendererDriven && !startedDocked) interactionMove = update
-    pointerProcess = TaskbarDocker.watchPointer(update, p => { void finish(p).catch(console.error) })
+    const end = (p?: { x: number; y: number }) => { void finish(p).catch(console.error) }
+    // 보조 프로그램이 죽어도 렌더러가 좌표를 보내고 있으면 끌기를 이어 간다. 작업 표시줄에서 시작한 끌기는 놓음을 알 길이 없어 거기서 끝낸다.
+    pointerProcess = TaskbarDocker.watchPointer(update, end, () => { if (interactionMove !== update) end() })
   } catch (err) {
     interacting = false
+    endInteraction = null
     interactionMove = null
     showDockPreview(false)
     console.error('[Window] Interaction failed:', err)
@@ -1247,61 +1216,48 @@ let popupPlacing = false
 let popupSaveTimer: ReturnType<typeof setTimeout> | undefined
 function savePopupBounds(b: Electron.Rectangle) {
   clearTimeout(popupSaveTimer)
-  popupSaveTimer = setTimeout(() => accountStore.saveConfig({ ...accountStore.getConfig(), popupBounds: { x: b.x, y: b.y, width: b.width, height: b.height } }), 300)
+  popupSaveTimer = setTimeout(() => accountStore.patchConfig({ popupBounds: { x: b.x, y: b.y, width: b.width, height: b.height } }), 300)
 }
 
 /** 팝업 창 옮기기·크기 바꾸기. 위젯 창과 같은 제스처(렌더러가 좌표를 보냄)이고, 작업표시줄 도킹만 없다. */
 function beginPopupInteraction(kind: string, pointerOrigin?: {x:number;y:number}) {
-  if (interacting || !popupWindow || popupWindow.isDestroyed() || !/^(move|resize-(n|s|e|w|ne|nw|se|sw)|scale-(ne|nw|se|sw))$/.test(kind)) return
+  if (interacting || !popupWindow || popupWindow.isDestroyed() || !GESTURES.test(kind)) return
   interacting = true
   const win = popupWindow
-  const startScale = Math.round(uiZoom() * 100)
-  let liveScale = startScale
   cancelHidePopup()
-  hideTip()
-  const origin = pointerOrigin && Number.isFinite(pointerOrigin.x) && Number.isFinite(pointerOrigin.y)
-    ? { x: Math.round(pointerOrigin.x), y: Math.round(pointerOrigin.y) } : screen.getCursorScreenPoint()
-  const shown = getAppState(), cardCount = shown.focus ? 1 : Math.max(1, visibleUsages(shown.usages, shown.accounts, shown.config).length), cardGap = Math.max(4, Math.min(16, shown.config.cardGap ?? 6))
-  const start = win.getBounds()
+  tips.hide()
+  const origin = gestureOrigin(pointerOrigin), start = win.getBounds(), displays = screen.getAllDisplays()
+  const sizing = kind === 'move' ? null : sizeGesture(win, kind, start, cardMetrics().minHeight)
   let last = origin
-  const displays = screen.getAllDisplays()
   const update = (p: { x: number; y: number }) => {
     if (win.isDestroyed()) return
     last = p
     const dx = p.x - origin.x, dy = p.y - origin.y
-    if (kind === 'move') { dragMove(win, start.x + dx, start.y + dy, start, p, displays); return }
-    if (kind.startsWith('scale-')) {
-      const g = scaleGesture(start, kind.slice(6) as ScaleCorner, dx, dy, startScale)
-      win.setBounds(g.bounds)
-      if (g.scale !== liveScale) { liveScale = g.scale; win.webContents.setZoomFactor(g.scale / 100) }
-      return
-    }
-    const edge = kind.slice(7)
-    let { x, y, width, height } = start
-    if (edge.includes('e')) width = Math.max(MIN_WINDOW_SIZE.width, start.width + dx)
-    if (edge.includes('w')) { width = Math.max(MIN_WINDOW_SIZE.width, start.width - dx); x = start.x + start.width - width }
-    const minH = Math.round(minWindowHeight(width / uiZoom(), cardCount, cardGap, !!accountStore.getConfig().hideHeader) * uiZoom())
-    if (edge.includes('s')) height = Math.max(minH, start.height + dy)
-    if (edge.includes('n')) { height = Math.max(minH, start.height - dy); y = start.y + start.height - height }
-    if (!edge.includes('s') && !edge.includes('n')) height = Math.max(minH, height)
-    win.setBounds({ x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) })
+    if (sizing) sizing.apply(dx, dy)
+    else dragMove(win, start.x + dx, start.y + dy, start, p, displays)
   }
+  const release = () => { interacting = false; endInteraction = null; interactionMove = null; cancelPopupInteraction = null }
   interactionMove = update
   endInteraction = async (p?: { x: number; y: number }) => {
-    if (!interacting) return
     if (p) update(p)
-    interacting = false
-    endInteraction = null
-    interactionMove = null
+    release()
     if (win.isDestroyed()) return
     const now = win.getBounds()
     const bounds = fitWindow(kind === 'move' ? { ...now, width: start.width, height: start.height } : now, screen.getDisplayNearestPoint(last).workArea)
     win.setBounds(bounds)
     savePopupBounds(bounds)
-    if (kind.startsWith('scale-')) commitGestureScale(liveScale, startScale, win)
+    if (sizing?.scaling) commitGestureScale(sizing.scale, sizing.startScale, win)
+  }
+  cancelPopupInteraction = () => {
+    release()
+    if (win.isDestroyed()) return
+    win.setBounds(start)
+    applyZoom()
   }
 }
 
+/** 팝업 화면을 다 읽었는지. 방금 만든 창은 읽고 나서 상태를 보내야 받는다. */
+let popupLoaded: Promise<unknown> = Promise.resolve()
 function createPopupWindow() {
   const config = accountStore.getConfig()
   const widgetPos = calculateWidgetPosition(config, currentWidgetWidth, currentWidgetHeight)
@@ -1326,16 +1282,13 @@ function createPopupWindow() {
   }, currentSurfaceKind())
   keepZoom(win)
   popupWindow.on('page-title-updated', event => event.preventDefault())
-  popupWindow.on('resize',()=>{if(popupWindow)applyWindowShape(popupWindow,'native')})
+  popupWindow.on('resize', () => applyWindowShape(win))
   popupWindow.on('moved', () => { if (popupWindow === win && !popupPlacing && win.isVisible()) savePopupBounds(win.getBounds()) })
 
   popupWindow.setAlwaysOnTop(true, 'screen-saver', 9999)
 
-  if (process.env.VITE_DEV_SERVER_URL) {
-    popupWindow.loadURL(`${process.env.VITE_DEV_SERVER_URL}#view=popup`)
-  } else {
-    popupWindow.loadFile(path.join(__dirname, '../dist/index.html'), { hash: 'view=popup', query: { view: 'popup' } })
-  }
+  popupLoaded = new Promise<void>(resolve => win.webContents.once('did-finish-load', () => resolve()))
+  loadView(win, 'popup')
 
   popupWindow.on('blur', () => {
     if (!isPopupLocked) {
@@ -1361,6 +1314,8 @@ async function showPopup(focus = false, lock = false) {
   const isAlreadyVisible = popupWindow.isVisible()
 
   if (!isAlreadyVisible) {
+    await Promise.race([popupLoaded, new Promise(r => setTimeout(r, 3000))])
+    if (!popupWindow || popupWindow.isDestroyed()) return
     // 팝업이 닫혀 있다가 새로 열릴 때만 위젯의 현재 위치를 기준으로 좌표를 결정하여 띄움 (뜬 후에는 자리 고정)
     await positionPopupWindow()
 
@@ -1425,9 +1380,10 @@ function hidePopup(force = false) {
   }
   isPopupLocked = false
   cancelHidePopup()
+  cancelPopupInteraction?.()
   if (popupWindow && !popupWindow.isDestroyed() && popupWindow.isVisible()) {
     // 카드 위에 마우스를 둔 채 닫으면(Esc·닫기) 렌더러가 마우스가 떠난 것을 알 수 없어 설명 창이 남는다.
-    hideTip()
+    tips.hide()
     popupWindow.hide()
     syncDialogTopmost() // 위젯 때문에 올려 둔 정보 창을 원래대로
   }
@@ -1496,54 +1452,9 @@ function getTrayIconImage(): Electron.NativeImage {
   )
 }
 
-/** Linux 자동 시작: ~/.config/autostart의 .desktop 파일(XDG 표준). AppImage면 그 파일 경로로 실행한다. */
-const linuxAutostartFile = () => path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'autostart', 'ai-usage-widget.desktop')
-function applyLinuxAutoLaunch(enable: boolean) {
-  const file = linuxAutostartFile()
-  if (!enable || !app.isPackaged) { fs.rmSync(file, { force: true }); return }
-  const exec = process.env.APPIMAGE || process.execPath
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  fs.writeFileSync(file, ['[Desktop Entry]', 'Type=Application', 'Name=AI Usage Widget', `Exec="${exec.replace(/"/g, '\\"')}" --hidden`, 'X-GNOME-Autostart-enabled=true', 'NoDisplay=false', ''].join('\n'))
-}
-
-/** Windows 시작 프로그램에 등록할 명령. Electron은 경로를 따옴표 없이 그대로 쓰므로(Electron 34, CVE-2026-34768) 직접 감싼다.
- *  감싸지 않으면 경로의 공백('AI Usage Widget.exe')에서 끊겨 로그인할 때 앱이 시작되지 않았다.
- *  등록 여부를 읽을 때도 같은 값으로 비교해야 한다(Electron은 등록값과 이 명령이 정확히 같은지 본다). */
-const windowsLoginItem = () => ({ path: `"${process.execPath}"`, args: ['--hidden'] })
-
-function applyAutoLaunch(enable: boolean) {
-  if (isPreview) return
-  if (process.platform === 'linux') {
-    try { applyLinuxAutoLaunch(enable) } catch (err) { console.warn('[Main] 자동 시작 파일을 쓰지 못했습니다:', err) } // i18n-ok
-    updateTrayMenu()
-    return
-  }
-  try {
-    if (!app.isPackaged) {
-      // 개발 모드에서는 node_modules/electron/dist/electron.exe가 인자 없이 시작프로그램에 등록되어
-      // 부팅 시 기본 Electron 환영 창이 뜨는 현상을 방지하기 위해 등록을 해제합니다.
-      app.setLoginItemSettings({
-        openAtLogin: false,
-        path: process.execPath
-      })
-      updateTrayMenu()
-      return
-    }
-
-    app.setLoginItemSettings({ openAtLogin: enable, ...windowsLoginItem() })
-    updateTrayMenu()
-  } catch (err) {
-    console.warn('[Main] Failed to setLoginItemSettings:', err)
-  }
-}
-
 function updateTrayMenu() {
   if (!tray || tray.isDestroyed()) return
   const config = accountStore.getConfig()
-  const isAutoStart = process.platform === 'linux' ? fs.existsSync(linuxAutostartFile())
-    : app.isPackaged
-    ? (app.getLoginItemSettings(windowsLoginItem()).openAtLogin ?? config.openAtLogin ?? true)
-    : (config.openAtLogin ?? false)
 
   const contextMenu = Menu.buildFromTemplate([
     {
@@ -1571,22 +1482,12 @@ function updateTrayMenu() {
     { label: tr('정보·업데이트'), click: () => openAboutWindow() },
     { type: 'separator' },
     {
-      label: tr('Windows를 켤 때 함께 시작'),
+      label: tr('컴퓨터를 켤 때 함께 시작'),
       type: 'checkbox',
-      checked: isAutoStart,
-      click: (item) => {
-        const nextConfig = { ...accountStore.getConfig(), openAtLogin: item.checked }
-        accountStore.saveConfig(nextConfig)
-        applyAutoLaunch(item.checked)
-        broadcastState()
-      }
+      checked: config.openAtLogin !== false,
+      click: (item) => changeConfig({ openAtLogin: item.checked })
     },
-    {
-      label: tr('지금 새로고침'),
-      click: () => {
-        quotaManager.refreshAll().then(() => broadcastState())
-      }
-    },
+    { label: tr('지금 새로고침'), click: () => { void refreshNow() } },
     // 설치판에서만: 새 버전이 받아져 있으면 바로 설치, 아니면 확인
     ...(updater?.state.status === 'ready' ? [{ label: tr('새 버전 {version} 설치하고 다시 시작', { version: updater.state.version ?? '' }), click: () => { updater?.install() } }] : []),
     { type: 'separator' },
@@ -1606,28 +1507,21 @@ function updateTrayMenu() {
 /** 언어 하위 메뉴(트레이). ☰ 메뉴는 화면 쪽에서 같은 항목을 만든다. */
 function languageMenu(): Electron.MenuItemConstructorOptions[] {
   const setting = accountStore.getConfig().language ?? 'system'
-  const pick = (language: LangSetting) => { void setLanguage(language) }
+  const pick = (language: LangSetting) => changeConfig({ language })
   return [
     { label: tr('시스템 따라'), type: 'radio', checked: setting === 'system', click: () => pick('system') },
     { type: 'separator' },
     ...(['ko', 'en'] as const).map((l): Electron.MenuItemConstructorOptions => ({ label: LANG_NAMES[l], type: 'radio', checked: setting === l, click: () => pick(l) })),
   ]
 }
-/** 언어를 바꾸고 모든 창·트레이에 바로 반영한다. */
-async function setLanguage(language: LangSetting) {
-  accountStore.saveConfig({ ...accountStore.getConfig(), language })
-  applyLang(language)
-  relabelForLanguage()
-  updateTrayMenu()
-  broadcastState()
-}
 /** 언어를 바꾼 뒤: 열려 있는 창의 제목과 단축키 오류 목록(단축키 이름)을 새 언어로 다시 정한다. */
 function relabelForLanguage() {
   const titles: Array<[BrowserWindow | null | undefined, string]> = [
     [widgetWindow, tr('AI 사용량')], [popupWindow, tr('AI 사용량 · 상세')], [aboutWindow, tr('AI 사용량 정보')],
-    [statsWindow, tr('AI 사용량 통계')], [settingsWindow, tr('AI 사용량 설정')], [dockGhost, tr('도킹 미리보기')], [tipWindow, tr('설명')],
+    [statsWindow, tr('AI 사용량 통계')], [settingsWindow, tr('AI 사용량 설정')], [dockGhost, tr('도킹 미리보기')],
   ]
   for (const [win, title] of titles) if (win && !win.isDestroyed()) win.setTitle(title)
+  tips.setTitle(tr('설명'))
   registerShortcuts()
 }
 
@@ -1646,7 +1540,7 @@ function createTray() {
     if (now - lastTrayClick < 500) return
     lastTrayClick = now
     // 트레이로 숨겼으면 다시 보인다. 창 모드는 창을, 독 모드는 위젯을 연다.
-    if (widgetManuallyHidden || !dockSupported || accountStore.getConfig().placementMode !== 'docked') void showWidgetWindow()
+    if (widgetHidden || !dockSupported || accountStore.getConfig().placementMode !== 'docked') void showWidgetWindow()
     else { popupToggledByTrayClick = now; void togglePopup() }
   })
   // Windows는 더블 클릭 앞에 클릭을 먼저 보낸다. 독 모드에서 그 클릭이 위젯을 열었으면 도로 닫고 위치만 알린다.
@@ -1669,172 +1563,32 @@ function setupIpcHandlers() {
     return getAppState()
   })
 
+  const ctx: IpcContext = { preview: isPreview, store: accountStore, quota: quotaManager, state: getAppState, broadcast: broadcastState, refresh: refreshNow, applyConfigChange, relayoutDock, cardsChanged }
+  registerAccountIpc(ctx)
+  registerProfileIpc(ctx)
+  registerSettingsIoIpc(ctx)
+
+  // 설정을 바꿔도 열려 있는 팝업의 자리는 옮기지 않는다(슬라이더를 만지는 동안 창이 움직이면 안 된다). 자리는 팝업을 열 때만 정한다.
   ipcMain.handle(IPC_CHANNELS.UPDATE_CONFIG, async (_event, rawPatch: unknown) => {
-    const patch = sanitizeConfigPatch(rawPatch)
-    const prevConfig = accountStore.getConfig()
-    // 스케일을 바꾸면 창 크기도 같은 비율로 바꿔 창 안의 배치가 그대로인 채 균일하게 커지고 작아지게 한다.
-    if (patch.fontScale !== undefined) {
-      const ratio = patch.fontScale / (prevConfig.fontScale || 100)
-      setTimeout(() => { if (Math.abs(ratio - 1) > .001) rescaleWindows(ratio); applyZoom() }, 0)
-    }
-    // 배치 전환은 네이티브 부모 창 변경과 함께 수행한다. 일반 디자인 변경은 창 위치를 건드리지 않는다.
-    const requestedMode = patch.placementMode
-    const nextConfig: WidgetConfig = { ...prevConfig, ...patch, placementMode: prevConfig.placementMode }
-    accountStore.saveConfig(nextConfig)
-
-    if (patch.doubleClickToOpenPopup !== undefined) {
-      lastDockedWidgetClickAt = 0
-    }
-
-    // 윈도우 시작 시 실행 설정 변경 시 적용
-    if (patch.openAtLogin !== undefined && prevConfig.openAtLogin !== nextConfig.openAtLogin) {
-      applyAutoLaunch(Boolean(nextConfig.openAtLogin))
-    }
-
-    // 갱신 주기 변경 시 폴링 인터벌 동적 재적용
-    if (patch.autoUpdate !== undefined || patch.updateHour !== undefined) updater?.schedule(nextConfig.autoUpdate !== false, nextConfig.updateHour ?? 3)
-    if (patch.refreshIntervalSec !== undefined && prevConfig.refreshIntervalSec !== nextConfig.refreshIntervalSec) {
-      if (!isPreview) quotaManager.startPolling(nextConfig.refreshIntervalSec, false)
-    }
-
-    // 모드 전환 감지 (docked <-> floating)
-    if (requestedMode && requestedMode !== prevConfig.placementMode) await setPlacement(requestedMode)
-    else if (nextConfig.placementMode === 'docked' && ['offsetPx', 'alignment', 'verticalOffsetPx'].some(k => k in patch)) await updateWidgetBounds()
-    if (patch.alwaysOnTop !== undefined) applyWindowTopmost(accountStore.getConfig())
-    // 제목줄을 다시 보이면 카드가 다 들어가도록 창 높이를 늘린다
-    if (patch.hideHeader === false && nextConfig.placementMode === 'floating' && !focusId) growToFitCards()
-    if (patch.appearance !== undefined || patch.useAcrylic !== undefined || patch.opacity !== undefined) applySurface()
-    if (patch.clickThrough !== undefined) { applyClickThrough(); updateTrayMenu() }
-    if (patch.hideOnFullscreen !== undefined) startFullscreenWatch()
-    if (patch.language !== undefined) { applyLang(nextConfig.language); relabelForLanguage(); updateTrayMenu() }
-    if (patch.design !== undefined || patch.rememberPerMonitor === true) rememberLayout()
-    if (patch.shortcuts !== undefined) { registerShortcuts(); updateTrayMenu() }
-    if (patch.webEnabled !== undefined || patch.webRemote !== undefined || patch.webPort !== undefined) applyWeb()
-    // [불변 원칙]: 팝업창은 최초 등장 시점에만 위젯 위치 기준으로 좌표를 설정합니다.
-    // 사용자가 팝업창을 열고 조작(슬라이더 등)하는 동안에는 팝업 위치가 이동하면 안 되므로
-    // 설정 변경(UPDATE_CONFIG) 시 positionPopupWindow()를 절대 호출하지 않습니다.
-    broadcastState()
+    const { placementMode, ...patch } = sanitizeConfigPatch(rawPatch)
+    changeConfig(patch)
+    // 창 ↔ 작업 표시줄 전환은 네이티브 부모 창을 바꾸는 일이라 따로 한다.
+    if (placementMode) await setPlacement(placementMode)
     return getAppState()
   })
-
   ipcMain.handle(IPC_CHANNELS.REFRESH_QUOTA, async () => {
-    if (isPreview) { broadcastState(); return getAppState() }
-    const refresh = quotaManager.refreshAll()
-    broadcastState()
-    await refresh
-    broadcastState()
+    const done = refreshNow()
+    broadcastState() // '새로고침 중' 표시
+    await done
     return getAppState()
   })
-
-  ipcMain.handle(IPC_CHANNELS.ADD_CUSTOM_ACCOUNT, (_event, acc: Partial<AccountConfig>) => {
-    // 직접 입력 계정: id는 항상 새로 만들고(기존 계정과 겹치지 않게) 숫자는 0~100으로 맞춘다.
-    const pct = (v: unknown, d: number) => typeof v === 'number' && Number.isFinite(v) ? Math.min(100, Math.max(0, Math.round(v))) : d
-    const text = (v: unknown, d: string, max: number) => typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : d
-    const m = acc?.customMock
-    const newAcc: AccountConfig = {
-      id: `custom-${Date.now()}`,
-      name: text(acc?.name, tr('직접 입력'), 60),
-      provider: 'custom',
-      enabled: true,
-      customMock: m ? {
-        primaryPercent: pct(m.primaryPercent, 50),
-        primaryReset: text(m.primaryReset, '', 20),
-        weeklyPercent: pct(m.weeklyPercent, 30),
-        weeklyReset: text(m.weeklyReset, '', 20),
-        iconLetter: text(m.iconLetter, 'C', 2).toUpperCase(),
-        brandColor: /^#[\da-f]{6}$/i.test(m.brandColor || '') ? m.brandColor! : '#3B82F6'
-      } : {
-        primaryPercent: 50,
-        primaryReset: '2h 30m',
-        weeklyPercent: 30,
-        weeklyReset: '4d 12h',
-        iconLetter: (acc.name || 'C').charAt(0).toUpperCase(),
-        brandColor: '#3B82F6'
-      }
-    }
-    accountStore.addAccount(newAcc)
-    broadcastState()
-    if (!isPreview) quotaManager.refreshAll().finally(() => broadcastState())
-    return getAppState()
-  })
-
-  ipcMain.handle(IPC_CHANNELS.RESTORE_DETECTED_APP, (_event, appData: any) => {
-    accountStore.restoreDetectedAccount(appData)
-    broadcastState()
-    if (!isPreview) quotaManager.refreshAll().finally(() => broadcastState())
-    return getAppState()
-  })
-
-  ipcMain.handle(IPC_CHANNELS.RESET_DEFAULT_ACCOUNTS, () => {
-    accountStore.resetToDefaultAccounts()
-    broadcastState()
-    if (!isPreview) quotaManager.refreshAll().finally(() => broadcastState())
-    return getAppState()
-  })
-
-  ipcMain.handle(IPC_CHANNELS.TOGGLE_ACCOUNT, (_event, id: string, enabled: boolean) => {
-    accountStore.toggleAccount(id, enabled)
-    broadcastState()
-    if (!isPreview) quotaManager.refreshAll().finally(() => broadcastState())
-    return getAppState()
-  })
-
-  ipcMain.handle(IPC_CHANNELS.REMOVE_ACCOUNT, (_event, id: string) => {
-    accountStore.removeAccount(id)
-    broadcastState()
-    return getAppState()
-  })
-
-  ipcMain.handle(IPC_CHANNELS.REORDER_ACCOUNT, (_event, id: string, direction: 'up' | 'down') => {
-    accountStore.reorderAccount(id, direction)
-    broadcastState()
-    return getAppState()
-  })
-
-  ipcMain.handle(IPC_CHANNELS.MOVE_ACCOUNT, (_event, id: string, beforeId: string | null) => {
-    accountStore.moveAccount(id, beforeId)
-    broadcastState()
-    return getAppState()
-  })
-  ipcMain.handle(IPC_CHANNELS.RENAME_ACCOUNT, (_event, id: string, name: string) => {
-    accountStore.renameAccount(String(id), String(name))
-    broadcastState()
-    return getAppState()
-  })
-  // 계정 표시 설정(모델 전용 한도 보기·작업표시줄에서만 숨김). 정해진 키만 받는다.
   // 사용 설명서 PDF: 설치본은 실행 파일 옆 '사용 설명서.pdf', 개발 중에는 프로젝트의 docs/user-guide.pdf.
-  ipcMain.handle(IPC_CHANNELS.UPDATE_CHECK, async () => { await updater?.check(true); return getAppState() })
+  ipcMain.handle(IPC_CHANNELS.UPDATE_CHECK, async () => { await updater?.check(); return getAppState() })
   ipcMain.handle(IPC_CHANNELS.UPDATE_INSTALL, () => updater?.install() ?? false)
   ipcMain.handle(IPC_CHANNELS.OPEN_GUIDE, async () => {
     const file = guidePath()
     if (!file) return false
     return (await shell.openPath(file)) === ''
-  })
-  ipcMain.handle(IPC_CHANNELS.ACCOUNT_DISPLAY, (_event, id: string, patch: { showScoped?: unknown; hiddenInDock?: unknown; barColor?: unknown; launchCli?: unknown; launchApp?: unknown; launchCwd?: unknown }) => {
-    const clean: { showScoped?: boolean; hiddenInDock?: boolean; barColor?: string; launchCli?: string; launchApp?: string; launchCwd?: string } = {}
-    // 직접 지정한 실행 대상: 있는 파일의 절대 경로만, 빈 값이면 자동으로 되돌린다.
-    for (const k of ['launchCli', 'launchApp'] as const) {
-      const v = patch?.[k]
-      if (v === '') clean[k] = undefined
-      else if (typeof v === 'string' && path.isAbsolute(v) && fs.existsSync(v)) clean[k] = v
-    }
-    // CLI 시작 폴더: 있는 폴더만, 빈 값이면 홈 폴더로
-    if (patch?.launchCwd === '') clean.launchCwd = undefined
-    else if (typeof patch?.launchCwd === 'string' && path.isAbsolute(patch.launchCwd) && fs.existsSync(patch.launchCwd) && fs.statSync(patch.launchCwd).isDirectory()) clean.launchCwd = patch.launchCwd
-    if (typeof patch?.showScoped === 'boolean') clean.showScoped = patch.showScoped
-    if (typeof patch?.hiddenInDock === 'boolean') clean.hiddenInDock = patch.hiddenInDock
-    // 평소 색: 'brand'(서비스 색으로 되돌림)·'green'·'#rrggbb'만 받는다.
-    if (patch?.barColor === 'brand') clean.barColor = undefined
-    else if (typeof patch?.barColor === 'string' && ownColor(patch.barColor)) clean.barColor = patch.barColor
-    accountStore.patchAccountDisplay(String(id), clean)
-    broadcastState()
-    if (clean.hiddenInDock !== undefined && accountStore.getConfig().placementMode === 'docked') void updateWidgetBounds()
-    return getAppState()
-  })
-  ipcMain.handle(IPC_CHANNELS.HIDE_ACCOUNT, (_event, id: string, hidden: boolean) => {
-    accountStore.hideAccount(id, hidden)
-    broadcastState()
-    return getAppState()
   })
   ipcMain.handle(IPC_CHANNELS.BEGIN_INTERACTION, (event, kind: string, origin?: {x:number;y:number}) =>
     popupWindow && !popupWindow.isDestroyed() && event.sender === popupWindow.webContents ? beginPopupInteraction(kind, origin) : beginWindowInteraction(kind, origin, true))
@@ -1847,13 +1601,7 @@ function setupIpcHandlers() {
     if (!scheduled) setImmediate(() => { const next = pendingMove; pendingMove = null; if (next) interactionMove?.(next) })
   })
   ipcMain.handle(IPC_CHANNELS.END_INTERACTION, (_event, point?: {x:number;y:number}) => endInteraction?.(point))
-  ipcMain.handle(IPC_CHANNELS.HIDE_WIDGET, () => {
-    widgetManuallyHidden = true
-    hideTip()
-    widgetWindow?.hide()
-    hidePopup(true)
-  })
-
+  ipcMain.handle(IPC_CHANNELS.HIDE_WIDGET, () => hideWidget('user'))
   ipcMain.handle(IPC_CHANNELS.HIDE_POPUP, () => {
     hidePopup(true)
   })
@@ -1875,8 +1623,11 @@ function setupIpcHandlers() {
   })
 
   ipcMain.handle(IPC_CHANNELS.TEST_NOTIFICATION, () => notifier?.test() ?? false)
-  ipcMain.on(IPC_CHANNELS.TIP_SHOW, (event, text: string, rect) => { void showTip(event.sender, String(text), rect).catch(() => {}) })
-  ipcMain.on(IPC_CHANNELS.TIP_HIDE, () => hideTip())
+  ipcMain.on(IPC_CHANNELS.TIP_SHOW, (event, text: unknown, r?: Partial<Electron.Rectangle>) => {
+    const rect = { x: Number(r?.x), y: Number(r?.y), width: Number(r?.width), height: Number(r?.height) }
+    if (Object.values(rect).every(Number.isFinite)) void tips.show(event.sender, String(text), rect).catch(() => {})
+  })
+  ipcMain.on(IPC_CHANNELS.TIP_HIDE, () => tips.hide())
   ipcMain.on(IPC_CHANNELS.WINDOW_CONTROL, (event, action: string) => {
     const win = BrowserWindow.fromWebContents(event.sender)
     if (!win || (win !== settingsWindow && win !== aboutWindow && win !== statsWindow)) return
@@ -1896,52 +1647,12 @@ function setupIpcHandlers() {
   ipcMain.handle(IPC_CHANNELS.OPEN_SETTINGS, (_event, tab?: SettingsTab) => {
     openSettingsWindow(tab || 'design')
   })
-  // 설정 백업·복원: 화면·알림 설정과 카드 목록만(로그인 정보는 앱이 갖고 있지 않다). 불러올 때도 같은 검사를 거친다.
-  ipcMain.handle(IPC_CHANNELS.EXPORT_SETTINGS, async (event) => {
-    const win = BrowserWindow.fromWebContents(event.sender) || undefined
-    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '')
-    const r = await dialog.showSaveDialog(win!, { title: tr('설정 내보내기'), defaultPath: `ai-usage-settings-${stamp}.json`, filters: [{ name: 'JSON', extensions: ['json'] }] })
-    if (r.canceled || !r.filePath) return { ok: false }
-    const { windowBounds: _w, layoutsByMonitor: _l, claudeOrgsSeen: _c, cursorUsersSeen: _cu, profileLearned: _pl, grokOffered: _g, uiVersion: _u, webPasswordHash: _p, ...config } = accountStore.getConfig()
-    fs.writeFileSync(r.filePath, JSON.stringify({ app: 'ai-usage-widget', version: app.getVersion(), exportedAt: new Date().toISOString(), config, accounts: accountStore.getAccounts() }, null, 2), 'utf-8')
-    return { ok: true, message: tr('설정을 파일로 내보냈어요.') }
-  })
-  /** 불러오기 확인 창의 설명: 언제 내보냈는지와 카드 수에 따라 문장을 고른다. */
-  const importDetail = (exportedAt: unknown, cards: number) => {
-    const t = typeof exportedAt === 'string' && exportedAt ? new Date(exportedAt).toLocaleString(locale()) : ''
-    return t
-      ? cards ? tr('{time}에 내보낸 설정과 카드 {n}개로 지금 설정을 바꿔요.', { time: t, n: cards }) : tr('{time}에 내보낸 설정으로 지금 설정을 바꿔요.', { time: t })
-      : cards ? tr('내보낸 설정과 카드 {n}개로 지금 설정을 바꿔요.', { n: cards }) : tr('내보낸 설정으로 지금 설정을 바꿔요.')
-  }
-  ipcMain.handle(IPC_CHANNELS.IMPORT_SETTINGS, async (event) => {
-    const win = BrowserWindow.fromWebContents(event.sender) || undefined
-    const r = await dialog.showOpenDialog(win!, { title: tr('설정 불러오기'), properties: ['openFile'], filters: [{ name: 'JSON', extensions: ['json'] }] })
-    if (r.canceled || !r.filePaths[0]) return { ok: false }
-    let data: any
-    try { data = JSON.parse(fs.readFileSync(r.filePaths[0], 'utf-8')) } catch { return { ok: false, message: tr('읽을 수 없는 파일이에요.') } }
-    if (data?.app !== 'ai-usage-widget' || typeof data.config !== 'object') return { ok: false, message: tr('이 앱에서 내보낸 설정 파일이 아니에요.') }
-    const accounts = Array.isArray(data.accounts) ? data.accounts.filter((a: any) => a && typeof a.id === 'string' && typeof a.name === 'string' && typeof a.provider === 'string')
-      .map((a: any) => ({ id: a.id.slice(0, 120), name: a.name.slice(0, 80), provider: a.provider, enabled: a.enabled !== false, ...(typeof a.orgUuid === 'string' ? { orgUuid: a.orgUuid } : {}), ...(typeof a.homeDir === 'string' ? { homeDir: a.homeDir } : {}),
-        ...(a.hidden === true ? { hidden: true } : {}), ...(a.hiddenInDock === true ? { hiddenInDock: true } : {}), ...(a.showScoped === false ? { showScoped: false } : {}), ...(ownColor(a.barColor) ? { barColor: a.barColor } : {}),
-        ...(a.customMock && typeof a.customMock === 'object' ? { customMock: a.customMock } : {}), ...(a.isLocalIde === true ? { isLocalIde: true } : {}) })) : []
-    const ok = await dialog.showMessageBox(win!, { type: 'question', buttons: [tr('불러오기'), tr('취소')], defaultId: 0, cancelId: 1, title: tr('설정 불러오기'),
-      message: tr('이 파일의 설정으로 바꿀까요?'), detail: importDetail(data.exportedAt, accounts.length) })
-    if (ok.response !== 0) return { ok: false }
-    const prev = accountStore.getConfig()
-    const next = { ...prev, ...sanitizeConfigPatch(data.config), placementMode: prev.placementMode }
-    accountStore.saveConfig(next)
-    if (accounts.length) accountStore.saveAccounts(accounts as AccountConfig[])
-    if (prev.openAtLogin !== next.openAtLogin) applyAutoLaunch(Boolean(next.openAtLogin))
-    registerShortcuts(); applySurface(); applyWindowTopmost(next); updateTrayMenu(); broadcastState()
-    if (!isPreview) void quotaManager.refreshAll().then(() => broadcastState())
-    return { ok: true, message: tr('설정을 불러왔어요.') }
-  })
   ipcMain.handle(IPC_CHANNELS.OPEN_ABOUT, () => openAboutWindow())
   ipcMain.handle(IPC_CHANNELS.OPEN_STATS, (_event, id: unknown) => openStatsWindow(typeof id === 'string' ? id : undefined))
   ipcMain.handle(IPC_CHANNELS.GET_DAILY, () => history?.daily() ?? {})
   // API 요금 환산: 새로 덧붙은 기록을 읽기 시작하고(백그라운드) 지금까지의 집계를 바로 돌려준다. 통계 창이 읽는 중이면 다시 묻는다.
   ipcMain.handle(IPC_CHANNELS.GET_COSTS, async () => {
-    costScanner ||= new CostScanner(path.join(app.getPath('userData'), 'cost-cache.json'), costRoots)
+    costScanner ||= new CostScanner(path.join(app.getPath('userData'), 'cost-cache.json'), () => costRoots(accountStore.getAccounts()))
     modelPrices ||= new ModelPrices(path.join(app.getPath('userData'), 'model-prices.json'))
     const first = !Object.keys(modelPrices.table).length
     const pricing = modelPrices.refresh()
@@ -1950,12 +1661,10 @@ function setupIpcHandlers() {
     return costReport()
   })
   ipcMain.handle(IPC_CHANNELS.QUIT_APP, () => { app.quit() })
-  // 정보 창의 링크: 이 프로젝트 GitHub 주소만 연다.
   // 웹 페이지 접속 암호: 정하면 해시만 저장하고, null이면 없앤다. 바뀌면 열려 있던 페이지는 다시 암호를 묻는다.
   ipcMain.handle(IPC_CHANNELS.SET_WEB_PASSWORD, (_event, password: unknown) => {
     if (password !== null && (typeof password !== 'string' || password.length < 4 || password.length > 128)) return false
-    const { webPasswordHash: _old, ...rest } = accountStore.getConfig()
-    accountStore.saveConfig(password === null ? rest : { ...rest, webPasswordHash: hashPassword(password) })
+    accountStore.patchConfig({ webPasswordHash: password === null ? undefined : hashPassword(password) })
     applyWeb()
     broadcastState()
     return true
@@ -1963,6 +1672,7 @@ function setupIpcHandlers() {
   ipcMain.handle(IPC_CHANNELS.OPEN_WEB, async () => {
     if (web?.status.running) await shell.openExternal(`http://localhost:${accountStore.getConfig().webPort ?? DEFAULT_WEB_PORT}/`)
   })
+  // 정보 창의 링크: 이 프로젝트 GitHub 주소만 연다.
   ipcMain.handle(IPC_CHANNELS.OPEN_EXTERNAL, async (_event, url: string) => {
     if (typeof url !== 'string' || !/^https:\/\/github\.com\/(ngnearSINE\/ai-usage-widget|sallyHADEV\/ai-usage-taskbar-widget)(\/[\w./-]*)?$/.test(url)) return false
     await shell.openExternal(url); return true
@@ -1980,109 +1690,19 @@ function setupIpcHandlers() {
     const r = await dialog.showOpenDialog(win!, { title: typeof title === 'string' && title ? title.slice(0, 80) : tr('로그인 폴더 고르기'), properties: ['openDirectory', 'createDirectory'] })
     return r.canceled ? null : r.filePaths[0] || null
   })
-  // 두 번째 계정: Codex·Grok·Claude Code CLI의 다른 로그인 폴더. 그 폴더에 로그인 파일이 있어야 추가한다.
-  ipcMain.handle(IPC_CHANNELS.ADD_HOME_ACCOUNT, (_event, provider: unknown, homeDir: unknown, name: unknown) => {
-    if (provider !== 'codex' && provider !== 'xai' && provider !== 'claude') return { ok: false, message: tr('지원하지 않는 서비스예요.') }
-    if (typeof homeDir !== 'string' || !path.isAbsolute(homeDir) || !fs.existsSync(homeDir) || !fs.statSync(homeDir).isDirectory()) return { ok: false, message: tr('폴더를 찾을 수 없어요.') }
-    const svc = { codex: { file: 'auth.json', env: 'CODEX_HOME', cmd: 'codex login', title: 'Codex' }, xai: { file: 'auth.json', env: 'GROK_HOME', cmd: 'grok login', title: 'Grok' },
-      claude: { file: '.credentials.json', env: 'CLAUDE_CONFIG_DIR', cmd: tr('claude 로그인'), title: 'Claude' } }[provider]
-    if (!fs.existsSync(path.join(homeDir, svc.file))) {
-      return { ok: false, message: tr('이 폴더에 로그인 정보가 없어요. 터미널에서 {env}를 이 폴더로 두고 {cmd}을 먼저 해 주세요.', { env: svc.env, cmd: svc.cmd }) }
-    }
-    const same = accountStore.getAccounts().find(a => a.provider === provider && path.resolve(a.homeDir || '') === path.resolve(homeDir))
-    if (same) return { ok: false, message: tr("이미 '{name}' 카드로 추가돼 있어요.", { name: same.name }) }
-    const label = typeof name === 'string' && name.trim() ? name.trim().slice(0, 60) : `${svc.title} · ${path.basename(homeDir)}`
-    accountStore.addAccount({ id: `${provider}-home-${Date.now()}`, name: label, provider, enabled: true, homeDir })
-    broadcastState()
-    if (!isPreview) void quotaManager.refreshAll().then(() => broadcastState())
-    return { ok: true, message: tr("'{name}' 카드를 추가했어요.", { name: label }), state: getAppState() }
-  })
-  // 폴더로 계정 추가: 고른 폴더가 CLI 로그인 폴더인지, 앱 프로필(또는 프로필을 담은 상위 폴더)인지 먼저 알아본다.
-  ipcMain.handle(IPC_CHANNELS.INSPECT_FOLDER, async (_event, dir: unknown): Promise<FolderInspection> => {
-    if (!isFolder(dir)) return { kind: 'none' }
-    const providers = cliProvidersIn(dir)
-    return providers.length ? { kind: 'cli', providers } : inspectProfileFolder(dir)
-  })
-  // 앱 프로필 폴더 추가: 찾으면 설정에 남기고, 그 안의 계정은 예전에 지운 카드여도 다시 넣는다.
-  ipcMain.handle(IPC_CHANNELS.ADD_PROFILE_FOLDER, async (_event, dir: unknown) => {
-    if (!isFolder(dir)) return { ok: false, message: tr('폴더를 찾을 수 없어요.') }
-    const c = accountStore.getConfig(), key = pathKey(dir)
-    const before = c.profileFolders || []
-    const folders = before.some(f => pathKey(f) === key) ? before : [...before, dir]
-    // 직접 고른 폴더는 제외해 둔 것도 다시 조회한다.
-    const inFolder = (d: string) => { const k = pathKey(d); return k === key || k.startsWith(key + path.sep) }
-    accountStore.saveConfig({ ...c, profileFolders: folders, profileExcluded: (c.profileExcluded || []).filter(d => !inFolder(d)) })
-    await quotaManager.rescanProfiles()
-    const found = AppProfiles.under(dir).filter(p => !p.excluded)
-    if (!found.length) {
-      accountStore.saveConfig({ ...accountStore.getConfig(), profileFolders: before })
-      await quotaManager.rescanProfiles()
-      return { ok: false, message: tr('이 폴더에서 로그인된 앱 프로필을 찾지 못했어요. 그 프로필로 앱을 열어 로그인한 뒤 다시 골라 주세요.') }
-    }
-    const dirs = new Set(found.map(p => pathKey(p.dir)))
-    // 미리보기는 실제 로그인을 조회하지 않는다(설정과 목록만 바꾼다).
-    if (isPreview) { broadcastState(); return { ok: true, message: tr('앱 프로필 {n}개를 찾았어요. 로그인한 계정이 카드로 나타나요.', { n: found.length }), state: getAppState() } }
-    if (found.some(p => p.app === 'claude')) {
-      const orgs = await ClaudeOrgs.discover(true)
-      accountStore.forgetSeen('claudeOrgsSeen', orgs.filter(o => o.tokens.some(t => t.dir && dirs.has(pathKey(t.dir)))).map(o => o.orgUuid))
-    }
-    if (found.some(p => p.app === 'cursor')) {
-      const users = cursorUsers().filter(u => u.dirs.some(d => dirs.has(pathKey(d))))
-      accountStore.forgetSeen('cursorUsersSeen', users.map(u => u.userId))
-      // Cursor 카드가 하나도 없으면 하나 넣어 둔다(조회 때 이 폴더의 사용자들로 맞춰진다).
-      if (users.length && !accountStore.getAccounts().some(a => a.provider === 'cursor')) {
-        accountStore.addAccount({ id: 'local-cursor', name: 'Cursor', provider: 'cursor', enabled: true, cursorUser: users[0].userId })
-      }
-    }
-    await quotaManager.refreshAll()
-    broadcastState()
-    return { ok: true, message: tr('앱 프로필 {n}개를 찾았어요. 로그인한 계정이 카드로 나타나요.', { n: found.length }), state: getAppState() }
-  })
-  ipcMain.handle(IPC_CHANNELS.REMOVE_PROFILE_FOLDER, async (_event, dir: unknown) => {
-    if (typeof dir !== 'string') return null
-    const c = accountStore.getConfig(), key = pathKey(dir)
-    accountStore.saveConfig({ ...c, profileFolders: (c.profileFolders || []).filter(f => pathKey(f) !== key) })
-    await quotaManager.rescanProfiles()
-    broadcastState()
-    if (!isPreview) void quotaManager.refreshAll().then(() => broadcastState())
-    return getAppState()
-  })
-  // 찾은 프로필을 조회에서 빼거나 다시 넣는다(카드는 그대로 두고, 그 폴더의 로그인만 쓰지 않는다).
-  ipcMain.handle(IPC_CHANNELS.EXCLUDE_PROFILE, async (_event, dir: unknown, excluded: unknown) => {
-    if (typeof dir !== 'string' || typeof excluded !== 'boolean') return null
-    const c = accountStore.getConfig(), key = pathKey(dir)
-    const rest = (c.profileExcluded || []).filter(d => pathKey(d) !== key)
-    accountStore.saveConfig({ ...c, profileExcluded: excluded ? [...rest, dir] : rest })
-    await quotaManager.rescanProfiles()
-    broadcastState()
-    if (!isPreview) void quotaManager.refreshAll().then(() => broadcastState())
-    return getAppState()
-  })
-  // 깊게 찾기: 사용자 폴더 전체를 훑어 로그인된 앱 프로필을 찾아 기억한다(몇 초 걸릴 수 있다).
-  ipcMain.handle(IPC_CHANNELS.DEEP_SCAN_PROFILES, async () => {
-    if (isPreview) return { ok: true, message: tr('미리보기에서는 찾지 않아요.') }
-    await quotaManager.rescanProfiles()
-    const r = await AppProfiles.deepScan()
-    accountStore.saveConfig({ ...accountStore.getConfig(), profileLearned: r.learned })
-    await quotaManager.rescanProfiles()
-    await quotaManager.refreshAll()
-    broadcastState()
-    return { ok: true, message: r.added ? tr('새 앱 프로필 {n}개를 찾았어요.', { n: r.added }) : tr('새로 찾은 앱 프로필이 없어요.'), state: getAppState() }
-  })
   // Ctrl+1~5 크기: 위젯 창(자유 창)과 작업 표시줄 팝업. 왼쪽 위를 그대로 두고 화면 안으로 맞춘다.
   ipcMain.handle(IPC_CHANNELS.SIZE_PRESET, (event, n: number) => {
     const i = Math.round(Number(n)) - 1
     if (!(i >= 0 && i < 5)) return null
     const win = BrowserWindow.fromWebContents(event.sender)
-    const labels = [tr('아주 작게'), tr('작게'), tr('보통'), tr('크게'), tr('아주 크게')]
+    const labels = SIZE_NAMES.map(name => trText(name))
     if (win && win === widgetWindow && accountStore.getConfig().placementMode === 'floating') {
-      const st = getAppState(), cards = st.focus ? 1 : Math.max(1, visibleUsages(st.usages, st.accounts, st.config).length), gap = Math.max(4, Math.min(16, st.config.cardGap ?? 6))
       const sizes: Array<[number, number]> = [[220, 0], [320, 240], [480, 360], [700, 560], [980, 700]]
-      const [w, h0] = sizes[i], h = Math.max(h0, Math.round(minWindowHeight(w / uiZoom(), cards, gap, !!accountStore.getConfig().hideHeader) * uiZoom()))
+      const [w, h0] = sizes[i], h = Math.max(h0, cardMetrics().minHeight(w))
       const b = win.getBounds(), area = screen.getDisplayMatching(b).workArea
       const next = fitWindow({ x: b.x, y: b.y, width: Math.min(w, area.width), height: Math.min(h, area.height) }, area)
       win.setBounds(next)
-      accountStore.saveConfig({ ...accountStore.getConfig(), windowBounds: next })
+      accountStore.patchConfig({ windowBounds: next })
       rememberLayout()
       return labels[i]
     }
@@ -2097,7 +1717,7 @@ function setupIpcHandlers() {
     return null
   })
   ipcMain.handle(IPC_CHANNELS.SET_FOCUS, (_event, id: unknown) => setFocus(typeof id === 'string' ? id : null))
-  ipcMain.handle(IPC_CHANNELS.CARD_MENU, (event, id: string) => showCardMenu(event.sender, String(id)))
+  ipcMain.handle(IPC_CHANNELS.CARD_MENU, (event, id: string, at?: { x?: unknown; y?: unknown }) => showCardMenu(event.sender, String(id), menuPoint(event.sender, at)))
   // 제목줄 메뉴(☰)·카드 기준(▾): 화면 안에 그리면 작은 창에서 잘리므로 Windows 기본 메뉴로 띄우고 고른 항목만 돌려준다.
   ipcMain.handle(IPC_CHANNELS.POPUP_MENU, (event, items: unknown, at: { x?: unknown; y?: unknown } | undefined) => new Promise<string | null>(resolve => {
     const win = BrowserWindow.fromWebContents(event.sender)
@@ -2115,9 +1735,7 @@ function setupIpcHandlers() {
           click: () => { chosen = String(it.key) },
         })
     const template = build(items, 0)
-    // 화면 좌표(CSS 픽셀)를 창 좌표로: 스케일(확대 비율)을 곱한다.
-    const z = event.sender.getZoomFactor(), x = Math.round(Number(at?.x) * z), y = Math.round(Number(at?.y) * z)
-    Menu.buildFromTemplate(template).popup({ window: win, ...(Number.isFinite(x) && Number.isFinite(y) ? { x, y } : {}), callback: () => setImmediate(() => resolve(chosen)) })
+    Menu.buildFromTemplate(template).popup({ window: win, ...menuPoint(event.sender, at), callback: () => setImmediate(() => resolve(chosen)) })
   }))
   // Ctrl+두 번 클릭은 CLI, Shift+두 번 클릭은 데스크톱 앱. 못 찾으면 false.
   ipcMain.handle(IPC_CHANNELS.OPEN_SERVICE_TOOL, async (_event, kind: unknown, id: unknown) => {
@@ -2126,17 +1744,13 @@ function setupIpcHandlers() {
     return kind === 'cli' ? openCli(acc) : kind === 'app' ? openApp(acc) : false
   })
 
-  ipcMain.handle(IPC_CHANNELS.DETECT_LOCAL_APPS, async () => {
-    return await LocalAppDetector.detectAll()
-  })
-
   ipcMain.handle(IPC_CHANNELS.POPUP_READY, () => {
     revealPopup()
   })
 }
 
 app.whenReady().then(() => {
-  accountStore = new AccountStore()
+  accountStore = new AccountStore(app.getPath('userData'))
   // 미리보기: 예시 데이터의 계정(같은 서비스 두 번째 계정 등)이 목록에 없으면 넣는다(임시 설정 폴더라 실제 설정과 섞이지 않는다).
   if (isPreview) for (const u of previewUsages()) if (!accountStore.getAccounts().some(a => a.id === u.id)) accountStore.addAccount({ id: u.id, name: u.name, provider: u.provider, enabled: true })
   applyLang(accountStore.getConfig().language)
@@ -2150,19 +1764,21 @@ app.whenReady().then(() => {
     isPreview ? previewDaily(previewUsages(Date.now(), previewSpread()).map(u => u.id)) : undefined)
   const iconFile = process.platform === 'win32' ? 'icon.ico' : 'icon.png'
   const appIcon = [path.join(__dirname, '../public', iconFile), path.join(app.getAppPath(), 'public', iconFile), path.join(process.resourcesPath, 'public', iconFile)].find(p => fs.existsSync(p))
-  // 알림을 누르면 위젯을 다시 보여 준다(숨겨 둔 경우 포함).
   updater = new Updater({
     preview: isPreview,
-    onChange: () => { broadcastState(); updateTrayMenu() },
-    onReady: version => notifier?.notice(tr('새 버전 {version}이 준비됐어요', { version }), accountStore.getConfig().autoUpdate === false ? tr('창·위젯 제목줄의 ‘업데이트’를 누르면 설치하고 다시 시작해요.') : tr('{hour}시에 설치돼요. 제목줄의 ‘업데이트’로 지금 설치할 수도 있어요.', { hour: accountStore.getConfig().updateHour ?? 3 }), () => openAboutWindow()),
+    onChange: phase => { broadcastState(); if (phase) updateTrayMenu() },
+    // 자리를 비운 사이(10분 넘게 입력 없음)에 설치한다.
+    onReady: version => {
+      const c = accountStore.getConfig()
+      if (c.updateNotified === version) return // 같은 버전은 한 번만 알린다(앱을 다시 켤 때마다 알리지 않게)
+      accountStore.patchConfig({ updateNotified: version })
+      notifier?.notice(tr('새 버전 {version}이 준비됐어요', { version }), c.autoUpdate === false ? tr('창·위젯 제목줄의 ‘업데이트’를 누르면 설치하고 다시 시작해요.')
+        : tr('자리를 비운 사이나 {hour}시에 설치돼요. 제목줄의 ‘업데이트’로 지금 설치할 수도 있어요.', { hour: c.updateHour ?? 3 }), () => openAboutWindow())
+    },
   })
   updater.schedule(accountStore.getConfig().autoUpdate !== false, accountStore.getConfig().updateHour ?? 3)
-  notifier = new UsageNotifier(path.join(app.getPath('userData'), 'notify-state.json'), appIcon, () => {
-    if (!widgetWindow || widgetWindow.isDestroyed()) return
-    widgetManuallyHidden = false
-    widgetWindow.show()
-    void updateWidgetBounds()
-  })
+  // 알림을 누르면 위젯을 다시 보여 준다(숨겨 둔 경우 포함).
+  notifier = new UsageNotifier(path.join(app.getPath('userData'), 'notify-state.json'), appIcon, () => { void showWidgetWindow() })
   quotaManager.addProgressListener(() => broadcastState())
   quotaManager.addListener((usages) => {
     broadcastState()
@@ -2174,21 +1790,27 @@ app.whenReady().then(() => {
   })
 
   // 도킹을 못 하는 OS로 설정을 옮겨 왔으면 창 모드로 시작한다.
-  if (!dockSupported && accountStore.getConfig().placementMode === 'docked') accountStore.saveConfig({ ...accountStore.getConfig(), placementMode: 'floating' })
+  if (!dockSupported && accountStore.getConfig().placementMode === 'docked') accountStore.patchConfig({ placementMode: 'floating' })
   TaskbarDocker.warmHelper()
+  void TaskbarDocker.taskbarLight().then(light => { if (light !== null) setTaskbarLight(light) }).catch(() => {})
   warmLaunchers()
   void refreshLaunchers()
   refreshUsableRight()
   setupIpcHandlers()
   restoreLayout()
   createWidgetWindow()
-  createPopupWindow()
+  // 상세 팝업은 작업 표시줄에서 쓴다. 창 모드에서는 처음 열 때 만든다.
+  if (accountStore.getConfig().placementMode === 'docked') createPopupWindow()
   applySurface()
   web = new WebServer(path.join(__dirname, '../dist'), getAppState, broadcastState)
   applyWeb()
   createTray()
   registerShortcuts()
-  if (!isPreview) applyAutoLaunch(accountStore.getConfig().openAtLogin ?? true)
+  // Windows '시작 앱'에서 꺼 두었으면 앱 설정도 꺼짐으로 맞춘다.
+  const wanted = accountStore.getConfig().openAtLogin !== false
+  if (syncAutoStart(wanted) !== wanted) changeConfig({ openAtLogin: false })
+  powerMonitor.on('suspend', flushAll)
+  powerMonitor.on('shutdown', flushAll)
 
   if (!isPreview) {
     // 적응형 조회: 화면이 잠겼거나 10분 넘게 입력이 없으면 느리게, 잠금·절전에서 돌아오면 바로 묻는다.
@@ -2219,13 +1841,7 @@ app.whenReady().then(() => {
  * 전체 화면 앱이 뜨면 자유 창 위젯을 숨긴다(설정 '전체 화면 앱이 뜨면 숨기기', 기본 끔). 위젯과 같은 모니터인지 보려고 창 핸들을 넘기므로
  * 위젯 창을 새로 만들면 다시 건다. 감시 프로그램이 뜻밖에 끝나면 숨긴 창부터 되살린다(숨긴 채로 남지 않게, 재시작은 TaskbarDocker가 한다).
  */
-function restoreFromFullscreenHide() {
-  if (!widgetHiddenForFullscreen) return
-  widgetHiddenForFullscreen = false
-  if (!widgetWindow || widgetWindow.isDestroyed() || widgetManuallyHidden) return
-  widgetWindow.showInactive()
-  void updateWidgetBounds()
-}
+function restoreFromFullscreenHide() { if (widgetHidden === 'fullscreen') void showWidgetWindow(false) }
 function startFullscreenWatch() {
   if (!widgetWindow || widgetWindow.isDestroyed()) return
   if (accountStore.getConfig().hideOnFullscreen !== true) {
@@ -2233,16 +1849,9 @@ function startFullscreenWatch() {
     restoreFromFullscreenHide()
     return
   }
-  TaskbarDocker.startFullscreenWatcher(widgetWindow, (isFullscreen) => {
-    if (!widgetWindow || widgetWindow.isDestroyed() || widgetManuallyHidden) return
-    const cfg = accountStore.getConfig()
-    if (cfg.placementMode === 'floating') {
-      if (isFullscreen && widgetWindow.isVisible()) {
-        widgetHiddenForFullscreen = true
-        widgetWindow.hide()
-        hidePopup(true)
-      } else if (!isFullscreen) restoreFromFullscreenHide()
-    }
+  TaskbarDocker.startFullscreenWatcher(widgetWindow, isFullscreen => {
+    if (!isFullscreen) restoreFromFullscreenHide()
+    else if (!widgetHidden && accountStore.getConfig().placementMode === 'floating') hideWidget('fullscreen')
   }, restoreFromFullscreenHide)
 }
 
@@ -2250,17 +1859,18 @@ app.on('window-all-closed', () => {
   // 트레이에 상주하므로 창이 닫혀도 앱 종료 방지
 })
 
-app.on('will-quit', () => { globalShortcut.unregisterAll(); web?.stop() })
+app.on('will-quit', () => { flushAll(); globalShortcut.unregisterAll(); web?.stop(); CodexAppServerClient.close() })
 
 // 작업표시줄에 붙은 채로 끝내면 먼저 떼어 낸다. 예전에는 동기 실행으로 떼어 냈는데, 보조 프로그램이 이 창에 보내는
 // 메시지를 창 스레드가 막혀 받지 못해 종료가 수 초 멈췄다(실측 약 6초). 비동기로 떼어 내고 길어도 1.5초 뒤에는 끝낸다.
 let quitReady = false, quitPending = false
 app.on('before-quit', (event) => {
+  quitting = true
   if (!quitReady && widgetWindow && !widgetWindow.isDestroyed() && accountStore?.getConfig().placementMode === 'docked') {
     event.preventDefault()
     if (quitPending) return
     quitPending = true
-    clearTimeout(dockRetryTimer); dockRepairPending = false
+    clearTimeout(dockRetryTimer)
     TaskbarDocker.stopDockWatcher()
     const win = widgetWindow
     void Promise.race([TaskbarDocker.undockWindow(win), new Promise(r => setTimeout(r, 1500))])
@@ -2268,14 +1878,13 @@ app.on('before-quit', (event) => {
     return
   }
   clearTimeout(boundsSaveTimer)
-  history?.flush()
-  notifier?.flush()
   pointerProcess?.stop()
-  tipWindow?.destroy()
+  tips.destroy()
   dockGhost?.destroy()
   if (widgetWindow && !widgetWindow.isDestroyed() && accountStore?.getConfig().placementMode === 'floating') {
-    accountStore.saveConfig({ ...accountStore.getConfig(), windowBounds: widgetWindow.getBounds() })
+    accountStore.patchConfig({ windowBounds: widgetWindow.getBounds() })
   }
+  flushAll()
   cancelHidePopup()
   if (quotaManager) {
     quotaManager.stopPolling()

@@ -1,10 +1,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { createDecipheriv, pbkdf2Sync } from 'node:crypto'
+import { createDecipheriv, createHash, pbkdf2Sync } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { formatCountdown } from '../common/time-utils.js'
 import type { AccountConfig, AccountUsage, QuotaInfo } from '../common/types.js'
-import { appDataDir } from './platform-paths.js'
+import { appDataDir, powershellExe } from './platform-paths.js'
+import { quotaFromUsed } from './usage-quota.js'
 import { msg } from '../common/i18n.js'
 import { AppProfiles } from './app-profiles.js'
 
@@ -43,11 +43,8 @@ function unprotectKey(wrapped: Buffer): Promise<Buffer> {
     [Console]::Out.Write([Convert]::ToBase64String($key))
     [Array]::Clear($key,0,$key.Length)
   } catch { exit 1 }`
-  const executable = process.env.SystemRoot
-    ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    : 'powershell.exe'
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, ['-NoProfile', '-NonInteractive', '-EncodedCommand',
+    const child = spawn(powershellExe(), ['-NoProfile', '-NonInteractive', '-EncodedCommand',
       Buffer.from(script, 'utf16le').toString('base64')], {
       windowsHide: true, timeout: 5000, stdio: ['pipe', 'pipe', 'ignore']
     })
@@ -144,8 +141,21 @@ export function decryptClaudeCacheLinux(encoded: string, password: Buffer): unkn
 /** 실패 단계(복호화 내용이 섞이지 않게 단계 이름만). bare면 '실패'를 붙이지 않는다. */
 class StepError extends Error { constructor(readonly step: string, readonly bare = false) { super(step) } }
 
-/** 이 폴더의 OAuth 캐시를 연다(Windows DPAPI 키, Linux 키링 암호). */
+/**
+ * 연 결과를 폴더마다 기억한다. 푸는 데 매번 PowerShell(Windows)·python(Linux)을 띄워야 하는데 내용은 앱이 토큰을 갱신할 때(몇 시간에 한 번)만 바뀐다.
+ * 비교는 암호화된 원문의 지문으로 하고, 푼 내용은 조회에 쓰는 토큰과 마찬가지로 메모리에만 둔다.
+ */
+const opened = new Map<string, { stamp: string; cache: unknown }>()
 async function openClaudeCache(dir: string, encoded: string): Promise<unknown> {
+  const stamp = createHash('sha256').update(encoded).digest('hex'), known = opened.get(dir)
+  if (known?.stamp === stamp) return known.cache
+  const cache = await decryptCache(dir, encoded)
+  opened.set(dir, { stamp, cache })
+  return cache
+}
+
+/** 이 폴더의 OAuth 캐시를 연다(Windows DPAPI 키, Linux 키링 암호). */
+async function decryptCache(dir: string, encoded: string): Promise<unknown> {
   if (process.platform !== 'win32') {
     const v10 = Buffer.from(encoded, 'base64').subarray(0, 3).toString() === 'v10'
     let password: Buffer
@@ -184,23 +194,31 @@ export function decryptClaudeCache(encoded: string, key: Buffer): unknown {
 
 interface DesktopToken { token: string; expiresAt: number; subscriptionType?: string }
 
+const API_HOST = ':https://api.anthropic.com:'
+
+/** 캐시 키 `acct:<계정>|...:https://api.anthropic.com:<범위들>` 중 아직 유효한 anthropic 토큰. 다른 호스트(개발용 덮어쓰기)는 뺀다. */
+function* liveTokens(cache: object, now: number): Generator<{ accountUuid: string; scopes: string[]; entry: DesktopToken }> {
+  for (const [key, raw] of Object.entries(cache)) {
+    const match = /^acct:([^|]+)\|(.+)$/.exec(key)
+    if (!match) continue
+    const hostIdx = match[2].indexOf(API_HOST)
+    if (hostIdx === -1) continue
+    const entry = raw as Partial<DesktopToken> | null
+    if (!entry || typeof entry.token !== 'string' || !entry.token ||
+        typeof entry.expiresAt !== 'number' || !Number.isFinite(entry.expiresAt) || entry.expiresAt <= now) continue
+    yield { accountUuid: match[1], scopes: match[2].substring(hostIdx + API_HOST.length).split(' '), entry: entry as DesktopToken }
+  }
+}
+
 export function selectClaudeDesktopToken(cache: unknown, activeAccount: unknown, now = Date.now()): DesktopToken {
   if (!cache || typeof cache !== 'object' || typeof activeAccount !== 'string' || !activeAccount) {
     throw new Error(msg('Claude 앱 활성 계정 또는 OAuth 캐시 없음'))
   }
   const candidates: DesktopToken[] = []
-  for (const [key, raw] of Object.entries(cache)) {
-    const match = /^acct:([^|]+)\|(.+)$/.exec(key)
-    if (!match || match[1].toLowerCase() !== activeAccount.toLowerCase()) continue
-    // Do not send tokens from overridden development hosts or unrelated scopes.
-    const hostIdx = match[2].indexOf(':https://api.anthropic.com:')
-    if (hostIdx === -1) continue
-    const scopes = match[2].substring(hostIdx + ':https://api.anthropic.com:'.length).split(' ')
-    if (!scopes.includes('user:sessions:claude_code')) continue
-    const entry = raw as Partial<DesktopToken> | null
-    if (!entry || typeof entry.token !== 'string' || !entry.token ||
-        typeof entry.expiresAt !== 'number' || !Number.isFinite(entry.expiresAt) || entry.expiresAt <= now) continue
-    candidates.push(entry as DesktopToken)
+  for (const { accountUuid, scopes, entry } of liveTokens(cache, now)) {
+    // 활성 계정의, 사용량 조회 범위가 있는 토큰만 보낸다.
+    if (accountUuid.toLowerCase() !== activeAccount.toLowerCase() || !scopes.includes('user:sessions:claude_code')) continue
+    candidates.push(entry)
   }
   candidates.sort((a, b) => b.expiresAt - a.expiresAt)
   if (!candidates.length) throw new Error(msg('Claude 앱 사용량 조회 세션 없음 또는 만료됨'))
@@ -210,24 +228,24 @@ export function selectClaudeDesktopToken(cache: unknown, activeAccount: unknown,
 export function parseClaudeDesktopLiveUsage(raw: unknown, account: AccountConfig, tier?: string): AccountUsage {
   function quota(value: unknown): QuotaInfo {
     const v = value as { utilization?: unknown; resets_at?: unknown } | null
-    if (!v || typeof v.utilization !== 'number' || !Number.isFinite(v.utilization) ||
-        v.utilization < 0 || v.utilization > 100 ||
+    if (!v || typeof v.utilization !== 'number' || !Number.isFinite(v.utilization) || v.utilization < 0 ||
         (v.resets_at != null && (typeof v.resets_at !== 'string' || !Number.isFinite(Date.parse(v.resets_at))))) {
       throw new Error(msg('Claude 앱 사용량 응답 형식 오류'))
     }
-    const used = Math.round(v.utilization)
-    const resetTime = typeof v.resets_at === 'string' ? v.resets_at : undefined
-    return { percentUsed: used, percentLeft: 100 - used, remainingFraction: (100 - used) / 100,
-      resetTime, resetCountdown: formatCountdown(resetTime), isExhausted: v.utilization >= 100 }
+    // 추가 사용(초과 요금)을 켜면 100을 넘을 수 있다. 다 쓴 것으로 본다(quotaFromUsed가 100으로 자른다).
+    return quotaFromUsed(v.utilization, typeof v.resets_at === 'string' ? v.resets_at : undefined)
   }
   const data = raw as { five_hour?: unknown; seven_day?: unknown; limits?: unknown } | null
   if (!data) throw new Error(msg('Claude 앱 사용량 응답 없음'))
   const scopedQuotas = parseScopedLimits(data.limits)
+  const weekly = data.seven_day == null ? undefined : quota(data.seven_day)
+  // 5시간 한도 없이 주간 한도만 있는 조직
+  const isWeeklyOnly = data.five_hour == null && !!weekly
   return {
     id: account.id, name: account.name || 'Claude Code', provider: 'claude', iconLetter: 'C',
     brandColor: '#D97757', tier: msg('{plan} (앱 실시간 세션)', { plan: tier?.toUpperCase() || 'Claude' }),
-    dataSource: 'claude-desktop-live', status: 'ready', primaryQuota: quota(data.five_hour),
-    weeklyQuota: data.seven_day == null ? undefined : quota(data.seven_day), updatedAt: new Date().toISOString(),
+    dataSource: 'claude-desktop-live', status: 'ready', primaryQuota: isWeeklyOnly ? weekly! : quota(data.five_hour),
+    ...(isWeeklyOnly ? { isWeeklyOnly } : {}), weeklyQuota: weekly, updatedAt: new Date().toISOString(),
     ...(scopedQuotas.length ? { scopedQuotas } : {})
   }
 }
@@ -237,20 +255,14 @@ export interface ClaudeDesktopTokenEntry { accountUuid: string; token: string; e
 export function listClaudeDesktopTokens(cache: unknown, now = Date.now()): ClaudeDesktopTokenEntry[] {
   if (!cache || typeof cache !== 'object') return []
   const out: ClaudeDesktopTokenEntry[] = []
-  for (const [key, raw] of Object.entries(cache)) {
-    const match = /^acct:([^|]+)\|(.+)$/.exec(key)
-    if (!match) continue
-    const hostIdx = match[2].indexOf(':https://api.anthropic.com:')
-    if (hostIdx === -1) continue
-    const scopes = match[2].substring(hostIdx + ':https://api.anthropic.com:'.length).split(' ')
-    if (!scopes.includes('user:profile')) continue
-    const entry = raw as Partial<DesktopToken> | null
-    if (!entry || typeof entry.token !== 'string' || !entry.token ||
-        typeof entry.expiresAt !== 'number' || !Number.isFinite(entry.expiresAt) || entry.expiresAt <= now) continue
-    out.push({ accountUuid: match[1], token: entry.token, expiresAt: entry.expiresAt, scopes })
+  for (const { accountUuid, scopes, entry } of liveTokens(cache, now)) {
+    if (scopes.includes('user:profile')) out.push({ accountUuid, token: entry.token, expiresAt: entry.expiresAt, scopes })
   }
   return out
 }
+
+/** 폴더마다 마지막으로 읽은 토큰. 잠깐 읽지 못해도(부팅 직후 PowerShell이 늦는 등) 만료 전이면 이어 써서 그 조직이 사라지지 않게 한다. */
+const lastTokens = new Map<string, ClaudeDesktopTokenEntry[]>()
 
 export async function readClaudeDesktopTokens(): Promise<ClaudeDesktopTokenEntry[]> {
   if (process.platform !== 'win32' && process.platform !== 'linux') return []
@@ -261,8 +273,12 @@ export async function readClaudeDesktopTokens(): Promise<ClaudeDesktopTokenEntry
       if (!hasDesktopSession(dir)) continue
       const config = JSON.parse(await fs.promises.readFile(path.join(dir, 'config.json'), 'utf8'))
       if (typeof config['oauth:tokenCacheV2'] !== 'string') continue
-      out.push(...listClaudeDesktopTokens(await openClaudeCache(dir, config['oauth:tokenCacheV2'])).map(t => ({ ...t, dir })))
-    } catch { /* 이 폴더는 건너뛴다. 예외 메시지에 복호화 내용이 섞일 수 있어 남기지 않는다 */ }
+      const tokens = listClaudeDesktopTokens(await openClaudeCache(dir, config['oauth:tokenCacheV2'])).map(t => ({ ...t, dir }))
+      lastTokens.set(dir, tokens)
+      out.push(...tokens)
+    } catch { // 예외 메시지에 복호화 내용이 섞일 수 있어 남기지 않는다
+      out.push(...(lastTokens.get(dir) || []).filter(t => t.expiresAt > Date.now()))
+    }
   }
   return out
 }
@@ -280,9 +296,8 @@ export function parseScopedLimits(limits: unknown): Array<{ label: string; quota
     // 화면에 그대로 들어가는 이름이라 표시 문자만 남긴다(서버 응답을 HTML로 해석하지 않게).
     const label = typeof raw === 'string' ? raw.replace(/[<>&"'`]/g, '').trim().slice(0, 24) : ''
     if (!label) continue
-    const used = Math.max(0, Math.min(100, Math.round(l.percent)))
     const resetTime = typeof l.resets_at === 'string' && Number.isFinite(Date.parse(l.resets_at)) ? l.resets_at : undefined
-    out.push({ label, quota: { percentUsed: used, percentLeft: 100 - used, remainingFraction: (100 - used) / 100, resetTime, resetCountdown: formatCountdown(resetTime), isExhausted: used >= 100 } })
+    out.push({ label, quota: quotaFromUsed(l.percent, resetTime) })
   }
   return out
 }
@@ -304,6 +319,21 @@ export function parseRetryAfterMs(header: string | null, now = Date.now()): numb
     if (Number.isFinite(date) && date > now) return date - now
   }
   return DEFAULT_RATE_LIMIT_BACKOFF_MS
+}
+
+/** Claude OAuth API 요청 머리글(사용량·프로필 공통). */
+export const claudeOAuthHeaders = (token: string) => ({ Authorization: `Bearer ${token}`, 'anthropic-beta': 'oauth-2025-04-20', Accept: 'application/json' })
+
+/**
+ * OAuth 토큰으로 사용량 API를 한 번 부른다. 성공하면 응답, 실패 상태면 응답을 닫고 HTTP 상태를 돌려준다.
+ * 429면 `ClaudeRateLimitError`(Retry-After 포함)를 던지고, 네트워크 오류·시간 초과도 그대로 던진다. 해석은 `parseClaudeDesktopLiveUsage`.
+ */
+export async function requestClaudeUsage(token: string): Promise<Response | number> {
+  const res = await fetch('https://api.anthropic.com/api/oauth/usage', { headers: claudeOAuthHeaders(token), signal: AbortSignal.timeout(5000), redirect: 'error' })
+  if (res.ok) return res
+  await res.body?.cancel().catch(() => {})
+  if (res.status === 429) throw new ClaudeRateLimitError(parseRetryAfterMs(res.headers.get('retry-after')))
+  return res.status
 }
 
 export async function fetchClaudeDesktopLiveUsage(account: AccountConfig): Promise<AccountUsage> {
@@ -338,16 +368,8 @@ export async function fetchClaudeDesktopLiveUsage(account: AccountConfig): Promi
 
       const credential = selectClaudeDesktopToken(cache, activeAccount)
       step = msg('사용량 API 호출')
-      const response = await fetch('https://api.anthropic.com/api/oauth/usage', {
-        headers: { Authorization: `Bearer ${credential.token}`, 'anthropic-beta': 'oauth-2025-04-20', Accept: 'application/json' },
-        signal: AbortSignal.timeout(5000), redirect: 'error'
-      })
-      if (!response.ok) {
-        await response.body?.cancel().catch(() => {})
-        if (response.status === 429) throw new ClaudeRateLimitError(parseRetryAfterMs(response.headers.get('retry-after')))
-        failures.push(msg('사용량 API HTTP {status}', { status: response.status }))
-        continue
-      }
+      const response = await requestClaudeUsage(credential.token)
+      if (typeof response === 'number') { failures.push(msg('사용량 API HTTP {status}', { status: response })); continue }
       step = msg('사용량 응답 파싱')
       return parseClaudeDesktopLiveUsage(await response.json(), account, credential.subscriptionType)
     } catch (err) {

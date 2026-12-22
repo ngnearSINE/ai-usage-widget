@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { writeFileAtomic } from './file-write.js'
 
 /**
  * 다른 CLI의 로그인 토큰을 '만료된 뒤에만' 대신 갱신하는 공통 규칙(Claude Code·Grok).
@@ -34,8 +35,8 @@ export class RefreshTracker {
 
   failedAt(key: string) { return this.lastFailAt.get(key) || 0 }
   needsRelogin(key: string) { return this.relogin.get(key) === true }
-  /** 판단 결과를 기록한다('relogin'이면 다시 로그인 필요로 표시). */
-  decided(key: string, d: RefreshDecision) { this.relogin.set(key, d === 'relogin'); return d }
+  /** 판단 결과를 기록한다. 'wait'(실패 뒤 쉬는 중 등)은 아는 것이 없으므로 지난 표시를 그대로 둔다. 새로 로그인하면 'fresh'가 되어 풀린다. */
+  decided(key: string, d: RefreshDecision) { if (d === 'relogin' || d === 'fresh') this.relogin.set(key, d === 'relogin'); return d }
   /** 실패. relogin을 주면 '다시 로그인 필요' 여부도 바꾼다. */
   fail(key: string, relogin?: boolean): 'failed' { this.lastFailAt.set(key, Date.now()); if (relogin !== undefined) this.relogin.set(key, relogin); return 'failed' }
   ok(key: string): 'refreshed' { this.lastFailAt.delete(key); this.relogin.set(key, false); return 'refreshed' }
@@ -49,11 +50,33 @@ export class RefreshTracker {
   }
 }
 
-/** 다른 항목은 그대로 두고 같은 형식으로 원자적으로 쓴다(임시 파일에 쓴 뒤 바꿔치기). */
-export function writeJsonAtomic(file: string, data: unknown) {
-  const tmp = `${file}.tmp-${process.pid}`
-  fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 })
-  fs.renameSync(tmp, file)
+const WRITE_TRIES = 40
+const WRITE_WAIT_MS = 250
+/** 끝내 쓰지 못한 새 로그인 내용. 옛 갱신 토큰은 이미 쓴 것이라 이 값을 잃으면 그 CLI의 로그인이 끊긴다. */
+const unsaved = new Map<string, { data: unknown; mtimeMs: number }>()
+const mtimeOf = (file: string) => { try { return fs.statSync(file).mtimeMs } catch { return 0 } }
+
+/**
+ * 새 로그인 내용을 같은 형식으로 원자적으로 쓴다. 백신·동기화가 파일을 잡고 있으면 10초까지 기다리고, 그래도 안 되면 직접 쓴다.
+ * 그것도 안 되면 메모리에 두고 다음 조회 때(flushLoginFile) 다시 쓴다. 기다리는 사이 CLI가 파일을 바꿨으면 그쪽을 살리고 false를 돌려준다.
+ */
+export async function saveLoginFile(file: string, data: unknown, baseMtimeMs = mtimeOf(file)): Promise<boolean> {
+  const text = JSON.stringify(data)
+  for (let i = 0; i < WRITE_TRIES; i++) {
+    if (mtimeOf(file) !== baseMtimeMs) return false
+    try { writeFileAtomic(file, text, { mode: 0o600, tries: 1 }); unsaved.delete(file); return true }
+    catch { await new Promise(r => setTimeout(r, WRITE_WAIT_MS)) }
+  }
+  try { fs.writeFileSync(file, text, { encoding: 'utf-8', mode: 0o600 }); unsaved.delete(file); return true }
+  catch (err) { unsaved.set(file, { data, mtimeMs: baseMtimeMs }); throw err }
+}
+
+/** 지난번에 쓰지 못한 로그인 내용이 있으면 먼저 쓴다(그사이 파일이 바뀌었으면 버린다). */
+export async function flushLoginFile(file: string): Promise<void> {
+  const left = unsaved.get(file)
+  if (!left) return
+  unsaved.delete(file)
+  if (mtimeOf(file) === left.mtimeMs) await saveLoginFile(file, left.data, left.mtimeMs)
 }
 
 /** 갱신 토큰이 무효(만료·다른 곳에서 이미 사용)라는 응답인지. */

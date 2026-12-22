@@ -25,3 +25,16 @@ export function formatCountdown(targetDateOrMs: string | number | undefined): st
   }
   return `${minutes}m`
 }
+
+/** 이 PC 시간의 날짜 문자열(YYYY-MM-DD). 날짜로 읽을 수 없으면 빈 문자열. */
+export function dayKey(at: number | string | Date): string {
+  const d = new Date(at)
+  if (!Number.isFinite(d.getTime())) return ''
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+/** 이 PC 시간의 시각(HH:MM, 24시간). 날짜로 읽을 수 없으면 빈 문자열. */
+export function clockText(at: number | string | Date): string {
+  const d = new Date(at)
+  return Number.isFinite(d.getTime()) ? `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` : ''
+}

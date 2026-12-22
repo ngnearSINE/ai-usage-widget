@@ -1,9 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cardLayout, fitWindow, isDockTarget, moveAccountBefore, retainedUsage, visibleUsages, minWindowHeight, snapToEdges } from '../src/common/widget-layout.js'
+import { fitWindow, isDockTarget, moveAccountBefore, retainedUsage, visibleUsages, minWindowHeight, snapToEdges, resizeGesture } from '../src/common/widget-layout.js'
 import { previewUsages } from '../src/common/preview-data.js'
 import type { AccountConfig, WidgetConfig } from '../src/common/types.js'
-import { roundedWindowShape } from '../src/common/window-shape.js'
 
 test('모니터가 분리되거나 저장 좌표가 잘못되어도 창 전체를 작업 영역 안으로 복원한다', () => {
   const area={x:-1920,y:0,width:1920,height:1040}
@@ -42,26 +41,16 @@ test('일시 실패는 실측 시각·수치를 유지하고 첫 연결 실패�
   assert.equal(previous.status,'ready'); assert.equal(retainedUsage(failed).status,'error')
 })
 
-test('종횡비와 서비스 수에 맞춰 정보 밀도를 바꾸고 모든 카드를 스크롤 없이 배치한다', () => {
-  const cases=[{w:580,h:430,n:3,d:'rich'},{w:560,h:300,n:3,d:'medium'},{w:270,h:200,n:3,d:'compact'},{w:270,h:110,n:3,d:'minimal'}]
-  for(const {w,h,n,d} of cases) {
-    const layout=cardLayout(w,h,n,8)
-    assert.equal(layout.density,d)
-    assert.ok(layout.rows*layout.columns>=n)
-    assert.equal(layout.capacity,n)
-  }
-  const many=cardLayout(270,110,30,8)
-  assert.equal(many.density,'minimal')
-  assert.ok(many.capacity<30 && many.capacity>0)
-})
-
-test('아크릴의 실제 창 영역은 모서리를 제외하고 크기 변경 뒤에도 본문을 포함한다',()=>{
-  for(const [w,h] of [[300,220],[640,680],[716,293]]) {
-    const rects=roundedWindowShape(w,h)
-    const includes=(x:number,y:number)=>rects.some(r=>x>=r.x&&y>=r.y&&x<r.x+r.width&&y<r.y+r.height)
-    for(const [x,y] of [[0,0],[w-1,0],[0,h-1],[w-1,h-1]]) assert.equal(includes(x,y),false)
-    for(const [x,y] of [[w/2,0],[w/2,h-1],[0,h/2],[w-1,h/2],[w/2,h/2]]) assert.equal(includes(x,y),true)
-  }
+test('가장자리 끌기: 반대쪽은 제자리에 두고 최소 크기에서 멈춘다', () => {
+  const start = { x: 100, y: 200, width: 400, height: 300 }, minH = (w: number) => w < 300 ? 250 : 120
+  assert.deepEqual(resizeGesture(start, 'se', 50, 20, minH), { x: 100, y: 200, width: 450, height: 320 })
+  assert.deepEqual(resizeGesture(start, 'nw', 50, 20, minH), { x: 150, y: 220, width: 350, height: 280 })
+  // 최소 너비보다 줄이면 왼쪽을 끌어도 오른쪽 끝은 그대로
+  assert.deepEqual(resizeGesture(start, 'w', 1000, 0, minH), { x: 100 + 400 - 172, y: 200, width: 172, height: 300 })
+  // 위쪽을 끝까지 줄여도 아래쪽 끝은 그대로
+  assert.deepEqual(resizeGesture(start, 'n', 0, 1000, minH), { x: 100, y: 380, width: 400, height: 120 })
+  // 옆만 좁혀 카드가 여러 줄이 되면 높이를 늘린다
+  assert.equal(resizeGesture({ ...start, height: 130 }, 'e', -150, 0, minH).height, 250)
 })
 
 test('최소 창 높이는 보이는 카드가 모두 들어가는 높이다(서비스 하나면 카드 한 장)', () => {

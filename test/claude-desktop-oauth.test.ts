@@ -45,9 +45,14 @@ test('실시간 사용률 및 리셋 시각을 파싱하며 잘못된 응답을 
   assert.equal(usage.primaryQuota.resetTime, reset)
   assert.notEqual(usage.primaryQuota.resetCountdown, '--')
   assert.equal(usage.weeklyQuota?.resetCountdown, '--')
-  for (const bad of [undefined, {}, { five_hour: { utilization: '15' } }, { five_hour: { utilization: 101 } }, { five_hour: { utilization: 15, resets_at: 'bad-date' } }]) {
+  for (const bad of [undefined, {}, { five_hour: { utilization: '15' } }, { five_hour: { utilization: -1 } }, { five_hour: { utilization: 15, resets_at: 'bad-date' } }]) {
     assert.throws(() => parseClaudeDesktopLiveUsage(bad, account))
   }
+  // 추가 사용으로 100을 넘으면 다 쓴 것으로 본다. 5시간 한도 없이 주간만 오면 주간 카드로 보인다.
+  const over = parseClaudeDesktopLiveUsage({ five_hour: { utilization: 104 }, seven_day: null }, account)
+  assert.deepEqual([over.primaryQuota.percentUsed, over.primaryQuota.isExhausted], [100, true])
+  const weekly = parseClaudeDesktopLiveUsage({ five_hour: null, seven_day: { utilization: 30, resets_at: reset } }, account)
+  assert.deepEqual([weekly.isWeeklyOnly, weekly.primaryQuota.percentUsed], [true, 30])
 })
 
 test('Retry-After 헤더를 초·날짜로 해석하고 없으면 5분 쉰다', () => {

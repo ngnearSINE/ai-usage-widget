@@ -1,109 +1,37 @@
 import { staleTip } from '../../common/stale-notice.js'
-import type { AccountUsage, AppState, QuotaInfo, WidgetConfig, HeatSide, MenuItemSpec } from '../../common/types.js'
-import { LANG_NAMES, LANGUAGE_LABEL, locale, tr, trText } from '../../common/i18n.js'
-import { barColor, gradientColor, normalizeStops } from '../../common/bar-color.js'
+import type { AccountUsage, AppState, QuotaInfo, WidgetConfig, MenuItemSpec } from '../../common/types.js'
+import { LANG_NAMES, LANGUAGE_LABEL, tr, trText } from '../../common/i18n.js'
+import { barColor, gradientColor, normalizeStops, usageColor } from '../../common/bar-color.js'
 import { initCardGlow } from './card-glow.js'
 import { displayOf } from '../../common/display-options.js'
-import { visibleUsages } from '../../common/widget-layout.js'
-import { chooseLayout, DESIGNS, firstWindowLabel, lowestLeft, serviceModel, severity, SOURCE_LABEL, type DesignId, type ValueSource } from '../../common/usage-model.js'
+import { focusedUsages, SCALE_RANGE, visibleUsages } from '../../common/widget-layout.js'
+import { DESIGNS, firstWindowLabel, SOURCE_LABEL, thresholds, type ValueSource } from '../../common/usage-model.js'
+import { SHORTCUT_KEYS, SHORTCUT_NAMES } from '../../common/shortcuts.js'
+import { clockText } from '../../common/time-utils.js'
 import { renderAiIcon } from './ai-icons.js'
-import { renderCard, viewContext, isOutOfDate, PENDING_TIP } from './usage-views.js'
+import { viewContext, isOutOfDate, PENDING_TIP } from './usage-views.js'
+import { arrangeUsages, clustered, designOf, renderGrid, warnCount } from './card-grid.js'
+import { applyAppearance } from './appearance.js'
+import { icon } from './icons.js'
 import { updateMarkup } from '../dom-update.js'
-import { clusterByGroup } from '../../common/account-groups.js'
-import { maskText } from '../../common/privacy.js'
 import { buildCommands, type Command } from '../commands.js'
 import { closeOverlay, openHelp, openPalette, paletteOpen } from './palette.js'
+import { escapeText } from '../../common/html.js'
+import { createToast } from './toast.js'
 
-const paths: Record<string, string> = {
-  sliders: '<path d="M4 7h9m4 0h3M4 17h3m4 0h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
-  refresh: '<path d="M20 7v5h-5M4 17v-5h5"/><path d="M6.1 8a7 7 0 0 1 11.6-2L20 9M4 15l2.3 3A7 7 0 0 0 18 16"/>',
-  close: '<path d="m6 6 12 12M6 18 18 6"/>',
-  pin: '<path d="M9 4h6l-1 6 3 3v1H7v-1l3-3z"/><path d="M12 14v6"/>',
-  pinFill: '<path d="M9 4h6l-1 6 3 3v1H7v-1l3-3z" fill="currentColor"/><path d="M12 14v6"/>',
-  plus: '<path d="M12 5v14M5 12h14"/>',
-  bell: '<path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 7.5 2.5 7.5h-17S6 15 6 9"/><path d="M10.3 20a2 2 0 0 0 3.4 0"/>',
-  book: '<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5z"/><path d="M4 21.5A2.5 2.5 0 0 1 6.5 19H20"/>',
-  expand: '<path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7"/>',
-  minus: '<path d="M5 12h14"/>',
-  grid: '<rect x="4" y="4" width="6" height="6" rx="1.5"/><rect x="14" y="4" width="6" height="6" rx="1.5"/><rect x="4" y="14" width="6" height="6" rx="1.5"/><rect x="14" y="14" width="6" height="6" rx="1.5"/>',
-  dock: '<path d="M4 15V5h16v10M3 19h18M9 11l3 3 3-3M12 7v7"/>',
-  arrow: '<path d="m7 17 10-10M7 7h10v10"/>',
-  check: '<path d="m5 12 4 4L19 6"/>',
-  eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',
-  hidden: '<path d="m3 3 18 18M10.6 5.1A14 14 0 0 1 12 5c6.5 0 10 7 10 7a20 20 0 0 1-3.5 4.4M6.3 6.4A22 22 0 0 0 2 12s3.5 7 10 7a12 12 0 0 0 5-1.1"/>',
-  up: '<path d="m6 14 6-6 6 6"/>', down: '<path d="m6 10 6 6 6-6"/>',
-  chev: '<path d="m7 10 5 5 5-5"/>',
-  menu: '<path d="M5 7h14M5 12h14M5 17h14"/>',
-  folder: '<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
-  terminal: '<rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15h4.5"/>',
-  app: '<rect x="4" y="4" width="16" height="16" rx="4"/><path d="M9 12h6M12 9v6"/>',
-  undo: '<path d="M9 7 5 11l4 4"/><path d="M5 11h9a5 5 0 0 1 0 10h-2"/>',
-  trash: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/>',
-  taskbar: '<rect x="3" y="15" width="18" height="5" rx="1.5"/><path d="M7 17.5h2M11 17.5h2"/><path d="M12 4v7M9 8l3 3 3-3"/>',
-  pencil: '<path d="M4 20h4L19 9l-4-4L4 16v4z"/><path d="m14 6 4 4"/>',
-  brush: '<path d="M14.5 4.5 19.5 9.5 10 19H5v-5z"/><path d="m12.5 6.5 5 5"/>',
-  lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
-}
-export const icon = (name: string) => `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name] || paths.grid}</svg>`
-export const escapeText = (value: string) => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!)
-const color = (value?: string) => /^#[\da-f]{6}$/i.test(value || '') ? value! : '#8cbbff'
 const clamp = (n: number) => Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : 0
-const number = (n: number | undefined, min: number, max: number, fallback: number) => Number.isFinite(n) ? Math.min(max, Math.max(min, n!)) : fallback
-let busy = false
 let dragId: string | null = null
 let previewOrder: string[] | null = null // 카드를 끄는 동안의 임시 순서
 let lastState: AppState
 let host: HTMLElement
-let toastTimer: ReturnType<typeof setTimeout>
-// 떠 있는 알림. 설정을 바꾸면 화면을 다시 그리므로 알림 글자·표시 여부를 여기 두고 그릴 때마다 그대로 넣는다(안 그러면 바로 지워진다).
-let toastText = '', toastShown = false
-let mediaQuery: MediaQueryList | undefined
-let layoutObserver: ResizeObserver | undefined
+const toast = createToast(() => host), notify = toast.notify
 let layoutFrame = 0
+const layoutObserver = new ResizeObserver(() => { cancelAnimationFrame(layoutFrame); layoutFrame = requestAnimationFrame(layoutCards) })
+let observed: Element | null = null // 크기를 지켜보는 카드 영역(다시 그려도 요소가 같으면 그대로 둔다)
 let pageIndex = 0
 let pageCount = 1
+let pageSize = 1 // 한 쪽에 보이는 카드 수
 let delegated = false
-
-/** 진한 곳: 예전 값(네 모서리→테두리, 한 모서리→한쪽 왼쪽 위)을 지금 값으로 읽는다. */
-export function heatPlacement(config: WidgetConfig): { origin: 'edge' | 'center' | 'side'; side: HeatSide } {
-  const o = config.warnTintOrigin
-  if (o === 'corner') return { origin: 'side', side: config.warnTintSide || 'top-left' }
-  return { origin: o === 'center' || o === 'side' ? o : 'edge', side: config.warnTintSide || 'top-left' }
-}
-
-export function applyAppearance(config: WidgetConfig) {
-  document.documentElement.dataset.appearance = config.appearance === 'system'
-    ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : config.appearance || 'dark'
-  document.documentElement.dataset.bar = config.barStyle || 'silk'
-  document.documentElement.dataset.motion = config.motion || 'subtle'
-  document.documentElement.dataset.acrylic = String(config.useAcrylic !== false)
-  // 경고 배경: 세기는 0~100 연속값(기본 30 = 예전 100%), 진한 곳은 테두리·가운데·한쪽(8방향)
-  const heat = heatPlacement(config)
-  document.documentElement.dataset.heatOrigin = heat.origin
-  document.documentElement.dataset.heatSide = heat.side
-  document.documentElement.style.setProperty('--heat-max', (number(config.warnTintStrength, 0, 100, 30) / 100 * 1.5).toFixed(3))
-  // 퍼짐 0~100(기본 30 = 예전 모양): 진한 곳에서 번지는 길이와, 30을 넘으면 카드 전체에 깔리는 옅은 바탕
-  const spread = number(config.warnTintSpread, 0, 100, 30)
-  document.documentElement.style.setProperty('--heat-reach', (.4 + spread / 50).toFixed(3))
-  document.documentElement.style.setProperty('--heat-inner', `${(46 * (1 - spread / 100)).toFixed(1)}%`)
-  document.documentElement.style.setProperty('--heat-soft-pct', `${(Math.max(0, spread - 30) / 70 * 35).toFixed(1)}%`)
-  document.documentElement.style.setProperty('--accent', color(config.accentColor))
-  document.documentElement.style.setProperty('--panel-alpha', String(number(config.opacity, 0, 100, 70) / 100))
-  // 배경 색: 고르지 않으면 테마 바탕(라이트·다크에 따라 바뀜). 고르면 바탕은 그 색 그대로, 글씨·선 색만 테마를 따른다.
-  const bg = /^#[\da-f]{6}$/i.test(config.backgroundColor || '') ? config.backgroundColor! : '', root = document.documentElement.style
-  if (bg) {
-    const n = parseInt(bg.slice(1), 16)
-    root.setProperty('--surface', `${n >> 16}, ${n >> 8 & 255}, ${n & 255}`)
-    root.setProperty('--surface-raised', `color-mix(in srgb, ${bg} 94%, var(--ink))`)
-    root.setProperty('--surface-hover', `color-mix(in srgb, ${bg} 86%, var(--ink))`)
-  } else for (const k of ['--surface', '--surface-raised', '--surface-hover']) root.removeProperty(k)
-  document.documentElement.style.setProperty('--font-scale', '1') // 스케일은 창 전체 확대·축소로(메인 프로세스)
-  document.documentElement.style.setProperty('--card-gap', `${number(config.cardGap, 4, 16, 6)}px`)
-  if (!mediaQuery) {
-    mediaQuery = matchMedia('(prefers-color-scheme: light)')
-    mediaQuery.addEventListener('change', () => { if (lastState) applyAppearance(lastState.config) })
-  }
-}
 
 /* ---------- 작업표시줄 도킹 표시(기존 유지) ---------- */
 function miniSummary(u: AccountUsage, config: WidgetConfig) {
@@ -112,8 +40,8 @@ function miniSummary(u: AccountUsage, config: WidgetConfig) {
   // 모델 전용 주간 한도(Fable 등)를 보기로 둔 계정은 작업표시줄에도 세 번째 줄로 보인다(숨긴 계정은 상태에서 이미 빠져 있다).
   const scoped = u.scopedQuotas || []
   const rows = [...quotas, ...scoped.map(s => s.quota)]
-  const warn = Math.max(1, Math.min(60, config.warnPercent ?? 20)), showUsed = displayOf(config, u.id).showUsed
-  const colorOpts = { on: config.colorByUsage !== false, mode: config.colorMode, stops: normalizeStops(config.barStops), warn, crit: Math.max(0, Math.min(warn, config.critPercent ?? 10)) }
+  const { warn, crit } = thresholds(config), showUsed = displayOf(config, u.id).showUsed
+  const colorOpts = { on: config.colorByUsage !== false, mode: config.colorMode, stops: normalizeStops(config.barStops), warn, crit }
   return `<div class="mini-summary">${renderAiIcon(u.provider, u.name, config.iconStyle, 20)}<div class="mini-quotas ${rows.length > 2 ? 'three' : ''}">${rows.map((q, i) => {
     const value = available && q ? clamp(showUsed ? q.percentUsed : q.percentLeft) : null
     const name = i === 0 ? trText(firstWindowLabel(u.primaryKind)) : i === 1 ? tr('전체(주간)') : tr('{label}(주간)', { label: trText(scoped[i - 2].label) })
@@ -126,21 +54,17 @@ function miniSummary(u: AccountUsage, config: WidgetConfig) {
   }).join('')}</div></div>`
 }
 export function renderDockedUsage(u: AccountUsage, config: WidgetConfig) {
-  return `<div class="docked-service" data-account-id="${escapeText(u.id)}" style="--brand:${u.barColor || color(u.brandColor)}" title="${escapeText((n => u.pending ? `${n}\n${trText(PENDING_TIP)}` : isOutOfDate(u) ? `${n}\n${trText(staleTip(u, Date.now(), u.status === 'stale'))}` : n)(maskText(u.name, config.maskEmail === true)))}">${u.pending ? '<span class="stale-mark dock pending" aria-hidden="true"><i></i><i></i><i></i></span>' : isOutOfDate(u) ? '<span class="stale-mark dock" aria-hidden="true">!</span>' : ''}${miniSummary(u, config)}</div>`
+  return `<div class="docked-service" data-account-id="${escapeText(u.id)}" style="--brand:${usageColor(u)}" title="${escapeText((n => u.pending ? `${n}\n${trText(PENDING_TIP)}` : isOutOfDate(u) ? `${n}\n${trText(staleTip(u, Date.now(), u.status === 'stale'))}` : n)(u.name))}">${u.pending ? '<span class="stale-mark dock pending" aria-hidden="true"><i></i><i></i><i></i></span>' : isOutOfDate(u) ? '<span class="stale-mark dock" aria-hidden="true">!</span>' : ''}${miniSummary(u, config)}</div>`
 }
 
-/** 트레이·다른 창에서 '디자인 설정'을 열 때. 설정은 별도 설정 창에서 한다. */
-
 /* ---------- 본체 ---------- */
-const designOf = (config: WidgetConfig): DesignId => (DESIGNS.some(d => d[0] === config.design) ? config.design : 'rich') as DesignId
 function shownUsages(state: AppState) {
-  let list = visibleUsages(state.usages, state.accounts, state.config)
-  if (state.focus && list.some(u => u.id === state.focus)) return list.filter(u => u.id === state.focus)
-  if (previewOrder) { const at = new Map(previewOrder.map((id, i) => [id, i])); return [...list].sort((a, b) => (at.get(a.id) ?? 999) - (at.get(b.id) ?? 999)) }
-  // 여유가 적은 순 정렬은 연결된 서비스끼리만, 연결 안 된 카드는 뒤로.
-  if (state.config.sortLowFirst) list = [...list].sort((a, b) => lowestLeft(serviceModel(a)) - lowestLeft(serviceModel(b)))
-  // 같은 서비스의 여러 계정은 붙여 놓는다(묶음은 그 서비스가 처음 나온 자리에).
-  return state.config.groupAccounts !== false ? clusterByGroup(list) : list
+  const focused = focusedUsages(state)
+  if (focused) return focused
+  const list = visibleUsages(state.usages, state.accounts, state.config)
+  if (!previewOrder) return arrangeUsages(list, state.config)
+  const at = new Map(previewOrder.map((id, i) => [id, i]))
+  return [...list].sort((a, b) => (at.get(a.id) ?? 999) - (at.get(b.id) ?? 999))
 }
 
 /* ---------- 카드 순서 끌기 ----------
@@ -149,7 +73,7 @@ function shownUsages(state: AppState) {
    여유 적은 순 정렬이 켜져 있으면 순서를 바꿀 수 없음을 알린다. */
 function startCardReorder(card: HTMLElement, down: PointerEvent) {
   const id = card.dataset.card!, startX = down.clientX, startY = down.clientY
-  let started = false, grabX = 0, grabY = 0, order: string[] = [], slots: DOMRect[] = []
+  let started = false, grabX = 0, grabY = 0, order: string[] = [], dropBefore: string | null = null, slots: DOMRect[] = []
   let ghost: HTMLElement | null = null, frame: DOMRect, cardW = 0, cardH = 0
   const dash = () => host.querySelector<HTMLElement>('.dashboard')!
   const cardEl = () => host.querySelector<HTMLElement>(`[data-card="${CSS.escape(id)}"]`)
@@ -199,8 +123,14 @@ function startCardReorder(card: HTMLElement, down: PointerEvent) {
       if (d < best) { best = d; slot = i }
     })
     const next = order.filter(x => x !== id)
-    next.splice(Math.min(slot, next.length), 0, id)
-    if (next.join('|') !== (previewOrder || order).join('|')) relayout(next)
+    // 여러 쪽으로 나뉘어 있으면 지금 쪽의 칸 번호다.
+    const to = Math.min(slot + pageIndex * pageSize, next.length)
+    dropBefore = next[to] ?? null
+    next.splice(to, 0, id)
+    // 놓은 뒤에는 같은 서비스 계정이 다시 붙으므로, 끄는 동안에도 그 결과를 보여 준다.
+    const byId = new Map(lastState.usages.map(u => [u.id, u]))
+    const settled = clustered(next.map(x => byId.get(x)!).filter(Boolean), lastState.config).map(u => u.id)
+    if (settled.join('|') !== (previewOrder || order).join('|')) relayout(settled)
   }
   const cleanup = () => { host.removeEventListener('pointermove', move); host.removeEventListener('pointerup', up); host.removeEventListener('pointercancel', cancel); document.body.classList.remove('reordering') }
   const finish = async (save: boolean) => {
@@ -218,8 +148,7 @@ function startCardReorder(card: HTMLElement, down: PointerEvent) {
     ghost?.remove(); ghost = null
     previewOrder = null; dragId = null
     if (save && final.join('|') !== order.join('|')) {
-      const i = final.indexOf(id), beforeId = final[i + 1] ?? null
-      try { const next = await window.api.moveAccount(id, beforeId); renderDashboard(host, next, true); notify(tr('순서를 저장했어요.')); return }
+      try { const next = await window.api.moveAccount(id, dropBefore); renderDashboard(host, next, true); notify(tr('순서를 저장했어요.')); return }
       catch { notify(tr('순서를 저장하지 못했어요.')) }
     }
     renderDashboard(host, lastState, true)
@@ -242,7 +171,7 @@ export function renderDashboard(container: HTMLElement, state: AppState, force =
   host = container
   lastState = state
   applyAppearance(state.config)
-  if (!force && (busy || dragId)) return
+  if (!force && dragId) return
   const design = designOf(state.config)
   const header = web
     ? `<header class="dashboard-header"><div class="window-handle"><span class="app-symbol" aria-hidden="true"><i></i><i></i><i></i></span><span class="app-title">${tr('AI 사용량')}</span><span class="header-status" data-status></span></div>
@@ -259,14 +188,16 @@ export function renderDashboard(container: HTMLElement, state: AppState, force =
     <div class="header-hot" aria-hidden="true"></div>
     ${header}
     <main class="dashboard-content" data-grid-host data-keep><div class="service-grid"></div></main>
-    <div class="toast${toastShown ? ' visible' : ''}" role="status" aria-live="polite">${escapeText(toastText)}</div>
+    ${toast.html()}
     ${web ? '' : ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'].map(edge => `<div class="resize-handle resize-${edge}" data-resize="${edge}" aria-hidden="true"${edge.length === 2 ? ` title="${tr('끌어서 크기 바꾸기 · Ctrl을 누른 채 끌면 스케일(전체 확대·축소)')}"` : ''}></div>`).join('')}
   </div>`)
-  bindEvents(container, state)
-  layoutObserver?.disconnect()
-  layoutObserver = new ResizeObserver(() => { cancelAnimationFrame(layoutFrame); layoutFrame = requestAnimationFrame(layoutCards) })
+  bindEvents(container)
   const gridHost = container.querySelector('[data-grid-host]')
-  if (gridHost) layoutObserver.observe(gridHost)
+  if (gridHost !== observed) {
+    layoutObserver.disconnect()
+    observed = gridHost
+    if (gridHost) layoutObserver.observe(gridHost)
+  }
   layoutCards()
 }
 
@@ -274,59 +205,57 @@ export function renderDashboard(container: HTMLElement, state: AppState, force =
 function layoutCards() {
   const gridHost = host?.querySelector<HTMLElement>('[data-grid-host]')
   if (!gridHost || !lastState) return
-  const state = lastState, design = designOf(state.config)
-  const x = viewContext(state.config, state.history, visibleUsages(state.usages, state.accounts, state.config))
+  const state = lastState, visible = visibleUsages(state.usages, state.accounts, state.config)
+  const x = { ...viewContext(state.config, state.history, visible), focusable: !web }
   const all = shownUsages(state)
-  const gap = number(state.config.cardGap, 4, 16, 6)
   // clientWidth/Height에는 안쪽 여백이 포함되므로 빼고 계산한다.
   const pad = parseFloat(getComputedStyle(gridHost).paddingLeft) || 0
   const W = gridHost.clientWidth - pad * 2, H = gridHost.clientHeight - pad * 2
   const anyLoading = state.isRefreshing || state.usages.some(u => u.status === 'loading')
-  const hidden = state.accounts.filter(a => a.enabled).length - visibleUsages(state.usages, state.accounts, state.config).length
-  let pages = 1, gridHtml: string
-  if (!all.length) {
-    gridHtml = `<div class="service-grid empty"><div class="empty-state">${icon(anyLoading ? 'refresh' : 'grid')}<h2>${anyLoading ? tr('서비스를 확인하고 있어요') : tr('표시할 서비스가 없어요')}</h2>${W > 260 && H > 140 ? `<p>${anyLoading ? tr('기존 로그인으로 사용량을 가져옵니다.') : tr('연결 상태와 숨김 설정을 서비스 관리에서 확인해 주세요.')}</p>` : ''}<button class="secondary-button" data-settings="services">${tr('서비스 관리')}</button></div></div>`
+  const hidden = state.accounts.filter(a => a.enabled).length - visible.length
+  let gridHtml: string
+  if (all.length) {
+    const g = renderGrid(all, state.config, x, W, H, pageIndex)
+    gridHtml = g.html; pageCount = g.pages; pageIndex = g.page; pageSize = g.per
   } else {
-    const L = chooseLayout(W, H, all.length, design, gap)
-    pages = Math.ceil(all.length / L.per)
-    pageCount = pages
-    pageIndex = Math.min(pageIndex, pages - 1)
-    const list = all.slice(pageIndex * L.per, pageIndex * L.per + L.per)
-    const spare = L.rows * L.cols - list.length
-    // 빈 격자 칸은 마지막 카드를 넓혀 채우고, 넓어진 카드는 자기 크기로 다시 판정한다.
-    gridHtml = `<div class="service-grid" style="grid-template-columns:repeat(${L.cols},minmax(0,1fr));grid-template-rows:repeat(${L.rows},minmax(0,1fr))">${list.map((u, i) => {
-      const last = spare && i === list.length - 1, w = last ? L.cw * (spare + 1) + gap * spare : L.cw
-      return renderCard(u, design, x, { w, h: L.ch }, last ? `grid-column:span ${spare + 1};--index:${i};` : `--index:${i};`)
-    }).join('')}</div>`
+    pageCount = 1; pageIndex = 0
+    const why = anyLoading ? tr('기존 로그인으로 사용량을 가져옵니다.')
+      : hidden > 0 ? tr('서비스 {n}개를 숨겨 두었어요. 서비스 관리에서 다시 보이게 할 수 있어요.', { n: hidden })
+      : tr('연결 상태와 숨김 설정을 서비스 관리에서 확인해 주세요.')
+    // 작은 창에서는 덜 중요한 것(그림·설명)부터 뺀다.
+    gridHtml = `<div class="service-grid empty"><div class="empty-state">${H > 130 ? icon(anyLoading ? 'refresh' : 'grid') : ''}${W > 150 && H > 80 ? `<h2>${anyLoading ? tr('서비스를 확인하고 있어요') : tr('표시할 서비스가 없어요')}</h2>` : ''}${W > 260 && H > 140 ? `<p>${why}</p>` : ''}<button class="secondary-button" data-settings="services">${tr('서비스 관리')}</button></div></div>`
   }
   updateMarkup(gridHost, gridHtml)
   // 제목줄 상태: 연결 수·마지막 확인·주의 수, 페이지가 나뉘면 페이지 넘김.
   const connected = state.usages.filter(u => ['ready', 'stale'].includes(u.status)).length
-  const warnN = all.filter(u => severity(serviceModel(u), x.warn, x.crit, x.per ? x.per(u.id).showPace : x.showPace)).length
-  const hm = (t: number) => new Date(t).toLocaleTimeString(locale(), { hour: '2-digit', minute: '2-digit', hour12: false })
+  const warnN = warnCount(all, x)
   const last = state.lastRefreshedAt ? Date.parse(state.lastRefreshedAt) : NaN
   // 마지막·다음 갱신 시각은 제목줄에 쓰지 않고 새로고침 단추의 설명으로만 보여 준다.
   const refreshBtn = host.querySelector<HTMLElement>('[data-action="refresh"]')
-  if (refreshBtn) refreshBtn.title = Number.isFinite(last) ? tr('새로고침 · 마지막 갱신 {last} · 다음 {next}', { last: hm(last), next: hm(last + (state.config.refreshIntervalSec || 60) * 1000) }) : tr('새로고침')
+  if (refreshBtn) refreshBtn.title = Number.isFinite(last) ? tr('새로고침 · 마지막 갱신 {last} · 다음 {next}', { last: clockText(last), next: clockText(last + (state.config.refreshIntervalSec || 60) * 1000) }) : tr('새로고침')
   const status = host.querySelector<HTMLElement>('[data-status]')
   const lock = state.config.clickThrough ? `<span class="lock-badge" title="${tr('클릭 통과 잠금 중')}">${icon('lock')}${tr('잠김')}${state.config.shortcuts?.lock ? ` · ${tr('{key}로 풀기', { key: escapeText(state.config.shortcuts.lock) })}` : ''}</span> · ` : ''
-  const focusName = state.focus ? maskText(state.accounts.find(a => a.id === state.focus)?.name || '', state.config.maskEmail === true) : ''
-  if (status && focusName) { status.innerHTML = `<button class="focus-chip" data-focus-off title="${popup ? tr('집중 모드 끄기 (카드 더블클릭)') : tr('집중 모드 끄기 (Esc · 카드 더블클릭)')}">${tr('집중: {name}', { name: escapeText(focusName) })} <span aria-hidden="true">✕</span></button>`; tickClock(true); return }
-  if (status) status.innerHTML = lock + (pages > 1
-    ? `<button class="pager" data-page="-1" aria-label="${tr('이전 서비스')}">‹</button><span>${pageIndex + 1}/${pages}</span><button class="pager" data-page="1" aria-label="${tr('다음 서비스')}">›</button>${warnN ? ` · <span class="w">${tr('{n}개 주의', { n: warnN })}</span>` : ''}`
-    : `<b>${anyLoading ? tr('확인 중') : tr('{n}개 연결', { n: connected })}</b>${state.preview ? `<span data-pv-fallback hidden> · ${tr('미리보기')}</span>` : ''}${warnN ? ` · <span class="w">${tr('{n}개 주의', { n: warnN })}</span>` : ''}${hidden > 0 ? web ? ` · ${tr('{n}개 숨김', { n: hidden })}` : ` · <button class="status-link" data-settings="services">${tr('{n}개 숨김', { n: hidden })}</button>` : ''}`)
+  const focusName = state.focus ? state.accounts.find(a => a.id === state.focus)?.name || '' : ''
+  const warnHtml = warnN ? ` · <span class="w">${tr('{n}개 주의', { n: warnN })}</span>` : ''
+  // 새로 만들지 않고 고쳐 쓴다(누르고 있던 쪽 넘김 단추의 초점이 풀리지 않게).
+  if (status) updateMarkup(status, `<span class="status-line">${focusName
+    ? `<button class="focus-chip" data-focus-off title="${popup ? tr('집중 모드 끄기 (카드 더블클릭)') : tr('집중 모드 끄기 (Esc · 카드 더블클릭)')}">${tr('집중: {name}', { name: escapeText(focusName) })} <span aria-hidden="true">✕</span></button>`
+    : lock + (pageCount > 1
+      ? `<button class="pager" data-page="-1" aria-label="${tr('이전 서비스')}">‹</button><span>${pageIndex + 1}/${pageCount}</span><button class="pager" data-page="1" aria-label="${tr('다음 서비스')}">›</button>${warnHtml}`
+      : `<b>${anyLoading ? tr('확인 중') : tr('{n}개 연결', { n: connected })}</b>${state.preview ? `<span data-pv-fallback hidden> · ${tr('미리보기')}</span>` : ''}${warnHtml}${hidden > 0 ? web ? ` · ${tr('{n}개 숨김', { n: hidden })}` : ` · <button class="status-link" data-settings="services">${tr('{n}개 숨김', { n: hidden })}</button>` : ''}`)}</span>`)
   tickClock(true)
 }
+const turnPage = (by: number) => { if (pageCount > 1) { pageIndex = (pageIndex + by + pageCount) % pageCount; layoutCards() } }
 
 /**
  * 제목줄 가운데 현재 시각. 왼쪽 상태 문구나 오른쪽 단추와 겹치면 숨긴다.
- * force면 자리를 다시 재고, 아니면(1초마다) 분이 바뀔 때만 글자를 바꾼다.
+ * force면 자리를 다시 재고, 아니면 분이 바뀔 때만 글자를 바꾼다.
  */
 function tickClock(force = false) {
   const clock = host?.querySelector<HTMLElement>('[data-clock]')
   if (!clock) return
   // 미리보기 앱이면 시각 뒤에 '(미리보기)'를 붙인다. 시계를 숨길 때는 왼쪽 상태 문구에 대신 보인다.
-  const now = new Date().toLocaleTimeString(locale(), { hour: '2-digit', minute: '2-digit', hour12: false }) + (lastState?.preview ? ` (${tr('미리보기')})` : '')
+  const now = clockText(Date.now()) + (lastState?.preview ? ` (${tr('미리보기')})` : '')
   if (!force) { if (clock.dataset.on === '1' && clock.textContent !== now) clock.textContent = now; return }
   clock.textContent = now; clock.dataset.on = '1'
   const header = clock.parentElement!, r = clock.getBoundingClientRect()
@@ -343,13 +272,6 @@ function tickClock(force = false) {
 }
 
 /* ---------- 메뉴 ---------- */
-/** 자동 업데이트 설치 시각 표기와 고르기. */
-export const hourLabel = (h: number) => h < 12 ? tr('오전 {h}시', { h: h % 12 || 12 }) : tr('오후 {h}시', { h: h % 12 || 12 })
-export function updateHourSelect(state: AppState) {
-  const cur = state.config.updateHour ?? 3
-  return `<select class="text-input short hour-select" data-update-hour aria-label="${tr('자동 업데이트 설치 시각')}" ${state.config.autoUpdate === false ? 'disabled' : ''}>${Array.from({ length: 24 }, (_, h) => `<option value="${h}" ${h === cur ? 'selected' : ''}>${hourLabel(h)}</option>`).join('')}</select>`
-}
-
 /** 새 버전을 받아 두었으면 제목줄에 짧은 '업데이트' 단추(마우스를 올리면 전체 안내). */
 export function updatePill(state: AppState) {
   const u = state.update
@@ -372,19 +294,12 @@ function openMenu(anchor: HTMLElement | { x: number; y: number }, items: MenuIte
 /** CLI·앱 열기(못 찾으면 안내). */
 async function openTool(kind: 'cli' | 'app', id: string) {
   const ok = await window.api.openServiceTool(kind, id).catch(() => false)
-  const name = maskText(lastState?.accounts.find(a => a.id === id)?.name || tr('이 서비스'), lastState?.config.maskEmail === true)
+  const name = lastState?.accounts.find(a => a.id === id)?.name || tr('이 서비스')
   notify(kind === 'cli'
     ? ok ? tr('{name} CLI를 터미널에서 여는 중이에요.', { name }) : tr('이 PC에서 {name} CLI를 찾지 못했어요.', { name })
     : ok ? tr('{name} 앱을 여는 중이에요.', { name }) : tr('이 PC에서 {name} 앱을 찾지 못했어요.', { name }))
 }
 
-function notify(message: string) {
-  toastText = message; toastShown = true
-  const toast = host.querySelector<HTMLElement>('.toast')
-  if (toast) { toast.textContent = message; toast.classList.add('visible') }
-  clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => { toastShown = false; host.querySelector('.toast')?.classList.remove('visible') }, 2400)
-}
 async function update(patch: Partial<WidgetConfig>) {
   try { const next = await window.api.updateConfig(patch); renderDashboard(host, next, true) }
   catch { notify(tr('설정을 저장하지 못했어요. 다시 시도해 주세요.')) }
@@ -407,8 +322,7 @@ function showPalette() { if (!web) openPalette(commands) }
 function showHelp() {
   if (web) return
   const sc = lastState.config.shortcuts || {}
-  const global = ([[sc.toggle, tr('창·작업 표시줄 독 보이기·숨기기')], [sc.lock, tr('클릭 통과 잠금·풀기')], [sc.cycle, tr('다음 디자인')]] as Array<[string | undefined, string]>)
-    .filter((r): r is [string, string] => !!r[0])
+  const global = SHORTCUT_KEYS.filter(k => sc[k]).map((k): [string, string] => [sc[k]!, trText(SHORTCUT_NAMES[k])])
   openHelp(commands, global)
 }
 
@@ -427,12 +341,18 @@ function mainMenu(): MenuItem[] {
     item('quit')]
 }
 
+/** 작업 표시줄에 붙어 있는 동안에는 창의 단축키를 받지 않는다. */
+const docked = () => !document.body.classList.contains('is-dashboard-view')
+
 /** 카드·메뉴처럼 배치 때마다 다시 그려지는 요소는 컨테이너에 한 번만 위임해 처리한다. */
 function bindDelegated(container: HTMLElement) {
   if (delegated) return
   delegated = true
   initCardGlow(container)
-  setInterval(() => tickClock(), 1000)
+  // 분이 바뀔 때 시각을 고친다. 잠자기에서 깨어난 뒤 오래 틀려 있지 않게 15초를 넘겨 기다리지 않고, 창이 숨어 있으면 쉰다.
+  const clockLoop = () => { if (!document.hidden) tickClock(); setTimeout(clockLoop, Math.min(15000, 60050 - Date.now() % 60000)) }
+  clockLoop()
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) tickClock() })
   container.addEventListener('click', e => {
     const t = e.target as HTMLElement
     if (web && !t.closest('[data-page]')) return
@@ -451,16 +371,26 @@ function bindDelegated(container: HTMLElement) {
         { key: 'all', label: tr('모든 카드에 같은 기준 적용'), run: () => { const all: Record<string, ValueSource> = {}; for (const u of lastState.usages) all[u.id] = now; void update({ valueSource: all }) } }])
       return
     }
+    // 제목줄 상태 줄의 'n개 숨김'처럼 배치할 때 새로 만들어지는 단추도 있어 개별 연결 대신 여기서 받는다.
+    const settings = t.closest<HTMLElement>('[data-settings]')
+    if (settings) { void window.api.openSettings(settings.dataset.settings as 'design' | 'services' | 'last'); return }
     if (t.closest('[data-focus-off]')) { void window.api.setFocus(null); return }
     const hand = t.closest<HTMLElement>('[data-open-cli]')
     if (hand) { e.stopPropagation(); void openTool('cli', hand.dataset.openCli!); return }
     if (t.closest('[data-update-install]')) { void window.api.installUpdate(); return }
     const pg = t.closest<HTMLElement>('[data-page]')
-    if (pg) { pageIndex = (pageIndex + Number(pg.dataset.page) + pageCount) % pageCount; layoutCards(); return }
+    if (pg) turnPage(Number(pg.dataset.page))
   })
+  // 여러 쪽이면 휠로도 넘긴다(한 번 굴릴 때 한 쪽).
+  let wheelAt = 0
+  container.addEventListener('wheel', e => {
+    if (pageCount < 2 || dragId || Math.abs(e.deltaY) < 4 || e.timeStamp - wheelAt < 260) return
+    wheelAt = e.timeStamp
+    turnPage(e.deltaY > 0 ? 1 : -1)
+  }, { passive: true })
   // Esc: 창은 집중 모드를 끄고, 위젯은 닫는다(열린 메뉴는 Windows가 먼저 닫는다).
   document.addEventListener('keydown', e => {
-    if (e.key !== 'Escape' || paletteOpen()) return
+    if (e.key !== 'Escape' || paletteOpen() || docked()) return
     if (popup) { void window.api.unlockPopup(); void window.api.hidePopup() }
     else if (lastState?.focus) void window.api.setFocus(null)
   })
@@ -477,7 +407,7 @@ function bindDelegated(container: HTMLElement) {
   container.addEventListener('pointerdown', e => {
     if (web) return
     const card = (e.target as HTMLElement).closest<HTMLElement>('[data-card]')
-    if (!card || e.button !== 0 || (e.target as HTMLElement).closest('button') || card.closest('.pv-win')) return
+    if (!card || e.button !== 0 || (e.target as HTMLElement).closest('button')) return
     // 보이는 카드가 한 장이면(집중 모드 포함) 바꿀 순서가 없고, 카드 위치를 고정했으면 순서를 바꾸지 않으니 제목줄처럼 창 전체를 옮긴다.
     if (lastState?.focus || lastState?.config.lockCards || container.querySelectorAll('.service-grid [data-card]').length <= 1) { startWindowGesture(card, e, 'move'); return }
     startCardReorder(card, e)
@@ -487,12 +417,21 @@ function bindDelegated(container: HTMLElement) {
     if (web) return
     const t = e.target as HTMLElement
     const card = t.closest<HTMLElement>('[data-card]')
-    if (card) { e.preventDefault(); void window.api.showCardMenu?.(card.dataset.card!); return }
+    if (card) {
+      e.preventDefault()
+      // 메뉴 키·Shift+F10으로 열면 마우스가 아니라 그 카드 자리에 연다.
+      const r = e.button === 2 ? null : card.getBoundingClientRect()
+      void window.api.showCardMenu(card.dataset.card!, r ? { x: Math.round(r.left + 12), y: Math.round(r.top + 28) } : undefined)
+      return
+    }
     if (t.closest('.dashboard-header')) { e.preventDefault(); openMenu({ x: e.clientX, y: e.clientY }, mainMenu()) }
   })
   // 숫자키 1~5로 크기, Ctrl+1~6으로 디자인 바꾸기, `로 제목줄 항상 숨기기, ~(Shift+`)로 카드 위치 고정(글자 입력 중이 아닐 때)
   document.addEventListener('keydown', e => {
-    if (web || paletteOpen() || (e.target as HTMLElement).closest?.('input,textarea') || e.altKey || e.metaKey || e.repeat) return
+    if (web || docked() || paletteOpen() || (e.target as HTMLElement).closest?.('input,textarea') || e.altKey || e.metaKey || e.repeat) return
+    // Tab으로 고른 카드에서 Enter: 집중 모드(두 번 누르기와 같다)
+    if (e.key === 'Enter' && (e.target as HTMLElement).matches?.('[data-card]')) { e.preventDefault(); void window.api.setFocus((e.target as HTMLElement).dataset.card!); return }
+    if (e.key === 'PageDown' || e.key === 'PageUp') { turnPage(e.key === 'PageDown' ? 1 : -1); return }
     if (e.ctrlKey && e.code === 'KeyK') { e.preventDefault(); showPalette(); return }
     if (e.key === '?') { e.preventDefault(); showHelp(); return }
     if (e.code === 'Backquote' && !e.ctrlKey) { e.preventDefault(); if (e.shiftKey) toggleLockCards(); else toggleHideHeader(); return }
@@ -507,9 +446,8 @@ function bindDelegated(container: HTMLElement) {
   })
 }
 
-function bindEvents(container: HTMLElement, state: AppState) {
+function bindEvents(container: HTMLElement) {
   bindDelegated(container)
-  container.querySelectorAll<HTMLElement>('[data-settings]').forEach(el => el.onclick = () => { void window.api.openSettings(el.dataset.settings as 'design' | 'services') })
   container.querySelectorAll<HTMLElement>('[data-action]').forEach(el => el.onclick = async () => {
     switch (el.dataset.action) {
       case 'refresh': try { await window.api.refreshQuota() } catch { notify(tr('새로고침에 실패했어요.')) }; break
@@ -524,7 +462,6 @@ function bindEvents(container: HTMLElement, state: AppState) {
     // Ctrl을 누른 채 모서리를 끌면 창 크기 대신 스케일(창 전체 확대·축소)을 바꾼다.
     startWindowGesture(el, e, edge ? (e.ctrlKey && edge.length === 2 ? `scale-${edge}` : `resize-${edge}`) : 'move')
   })
-  container.onkeydown = null
 }
 
 /** 창 옮기기·크기 바꾸기 제스처(제목줄·가장자리, 카드가 한 장일 때는 카드). */
@@ -548,7 +485,7 @@ function startWindowGesture(el: HTMLElement, e: PointerEvent, kind: string) {
     // 스케일을 바꿨으면 몇 %가 됐는지 알린다(새 설정은 메인이 상태로 다시 보낸다).
     if (kind.startsWith('scale-')) void Promise.resolve(done).then(() => setTimeout(() => {
       const now = lastState?.config.fontScale ?? 100
-      notify(now !== scaleBefore ? tr('스케일 {n}%', { n: now }) : tr('스케일은 80~150% 사이에서 바뀌어요.'))
+      notify(now !== scaleBefore ? tr('스케일 {n}%', { n: now }) : tr('스케일은 {min}~{max}% 사이에서 바뀌어요.', SCALE_RANGE))
     }, 150))
   }
   el.onpointercancel = () => { void window.api.endInteraction?.(); stop() }

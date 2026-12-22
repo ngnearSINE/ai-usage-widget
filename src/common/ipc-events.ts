@@ -7,6 +7,7 @@ export const IPC_CHANNELS = {
   RESET_DEFAULT_ACCOUNTS: 'account:reset-default-accounts',
   TOGGLE_ACCOUNT: 'account:toggle-account',
   REMOVE_ACCOUNT: 'account:remove-account',
+  UNDO_REMOVE_ACCOUNT: 'account:undo-remove',
   REORDER_ACCOUNT: 'account:reorder-account',
   MOVE_ACCOUNT: 'account:move-account',
   HIDE_ACCOUNT: 'account:hide-account',

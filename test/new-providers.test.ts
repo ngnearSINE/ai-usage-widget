@@ -25,16 +25,23 @@ test('Cursor: 이번 결제 주기의 사용률과 결제일, 플랜', () => {
   assert.throws(() => cursorUsageFromSummary(acc('cursor'), {}))
 })
 
-test('Cursor: 상태 DB에서 cursorAuth/accessToken 뒤의 JWT를, 만료가 늦은 것으로 읽는다', () => {
+test('Cursor: 상태 DB에서 cursorAuth/accessToken 뒤의 JWT를, 만료가 늦은 것으로 읽는다', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'aiu-cursor-'))
   const jwt = (exp: number) => `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify({ sub: 'google-oauth2|user_ABC', exp })).toString('base64url')}.c2ln`
   fs.writeFileSync(path.join(dir, 'state.vscdb'), Buffer.from(`\x00junk cursorAuth/accessToken\x01${jwt(100)}\x00 more`, 'latin1'))
   fs.writeFileSync(path.join(dir, 'state.vscdb-wal'), Buffer.from(`cursorAuth/accessToken${jwt(200)}`, 'latin1'))
   try {
-    const t = readCursorToken(dir)!
+    const t = (await readCursorToken(dir))!
     assert.equal(t.userId, 'user_ABC')
     assert.equal(t.expiresAt, 200e3)
-    assert.equal(readCursorToken(path.join(dir, 'none')), null)
+    assert.equal(await readCursorToken(path.join(dir, 'none')), null)
+    // 4MB 조각 경계에 걸쳐도 찾는다.
+    const edge = path.join(dir, 'edge'), key = `cursorAuth/accessToken${jwt(300)}`
+    fs.mkdirSync(edge)
+    fs.writeFileSync(path.join(edge, 'state.vscdb'), Buffer.concat([Buffer.alloc((4 << 20) - 40, 32), Buffer.from(`${key} cursorAuth/cachedEmailme@x.io\x00`), Buffer.alloc(5 << 20, 32)]))
+    const e = await readCursorToken(edge)
+    assert.equal(e?.expiresAt, 300e3)
+    assert.equal(e?.email, 'me@x.io')
   } finally { fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
@@ -82,7 +89,7 @@ test('Gemini: 개인 계정 지원 종료 표시는 Standard·유료 요금제�
 })
 
 test('요금 환산: 모델 가격 찾기와 비용 계산', async () => {
-  const { priceFor, costOf, summarize, dailyCosts } = await import('../src/common/cost.js')
+  const { priceFor, costOf, summarize, dailyCosts, modelName } = await import('../src/common/cost.js')
   const { pickPrices } = await import('../src/services/model-prices.js')
   const table = pickPrices({
     'claude-opus-5-5': { input_cost_per_token: 4e-6, output_cost_per_token: 2e-5, cache_read_input_token_cost: 2e-7, cache_creation_input_token_cost: 5e-6, cache_creation_input_token_cost_above_1hr: 8e-6 },
@@ -92,6 +99,8 @@ test('요금 환산: 모델 가격 찾기와 비용 계산', async () => {
   assert.deepEqual(Object.keys(table).sort(), ['claude-opus-5-5', 'gpt-6.1-sol'], 'Claude·OpenAI 모델만, 제공사 접두어 중복은 뺀다')
   assert.equal(priceFor('claude-opus-5-5-20261001', table), table['claude-opus-5-5'], '날짜 꼬리를 떼고 찾음')
   assert.equal(priceFor('gpt-6.1-sol-high', table), table['gpt-6.1-sol'], '앞부분이 같은 이름')
+  assert.deepEqual(['claude-opus-4-5-20251101', 'claude-3-5-sonnet-20241022', 'claude-opus-5', 'gpt-5.1-codex', 'gpt-6.1-sol-high', 'o4-mini'].map(modelName),
+    ['Claude Opus 4.5', 'Claude Sonnet 3.5', 'Claude Opus 5', 'GPT-5.1 Codex', 'GPT-6.1 Sol High', 'o4-mini'], '읽기 쉬운 모델 이름')
   assert.equal(priceFor('unknown-model', table), null)
   const t = { input: 1e6, output: 1e5, cacheRead: 1e6, cacheWrite5m: 1e5, cacheWrite1h: 1e5 }
   assert.ok(Math.abs(costOf(t, table['claude-opus-5-5']) - (4 + 2 + 0.2 + 0.5 + 0.8)) < 1e-9)
@@ -110,7 +119,7 @@ test('요금 환산 집계: Claude는 같은 응답을 한 번만, Codex는 누�
   const claudeDir = path.join(root, 'claude'), codexDir = path.join(root, 'codex', '2026', '10', '29')
   fs.mkdirSync(claudeDir, { recursive: true }); fs.mkdirSync(codexDir, { recursive: true })
   const asst = (id: string, out: number) => JSON.stringify({ type: 'assistant', requestId: `r-${id}`, timestamp: '2026-10-29T03:00:00Z', message: { id, model: 'claude-opus-5-5', usage: { input_tokens: 10, output_tokens: out, cache_read_input_tokens: 100, cache_creation_input_tokens: 50 } } })
-  fs.writeFileSync(path.join(claudeDir, 'a.jsonl'), [asst('m1', 5), asst('m1', 5), asst('m2', 7), '{"type":"user"}'].join('\n') + '\n')
+  fs.writeFileSync(path.join(claudeDir, 'a.jsonl'), [asst('m1', 1), asst('m1', 5), asst('m1', 5), asst('m2', 7), '{"type":"user"}'].join('\n') + '\n')
   fs.writeFileSync(path.join(claudeDir, 'b.jsonl'), asst('m1', 5) + '\n')
   const tc = (input: number, cached: number, output: number) => JSON.stringify({ type: 'event_msg', timestamp: '2026-10-29T04:00:00Z', payload: { type: 'token_count', info: { total_token_usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output } } } })
   const codexFile = path.join(codexDir, 'rollout.jsonl')
@@ -122,12 +131,21 @@ test('요금 환산 집계: Claude는 같은 응답을 한 번만, Codex는 누�
     await sc.scan()
     const day = new Date('2026-10-29T03:00:00Z'), key = `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`
     const c = sc.totals().claude[key]['claude-opus-5-5']
-    assert.equal(c.output, 12, 'm1·m2 한 번씩')
+    assert.equal(c.output, 12, 'm1은 덜 찬 첫 줄이 아니라 마지막 값으로, m2와 한 번씩')
     assert.equal(c.cacheRead, 200)
     const x = sc.totals().codex[key]['gpt-6.1-sol']
     assert.deepEqual({ input: x.input, cacheRead: x.cacheRead, output: x.output }, { input: 500, cacheRead: 2500, output: 120 })
     fs.appendFileSync(codexFile, tc(4000, 3000, 200) + '\n')
     await sc.scan()
     assert.equal(sc.totals().codex[key]['gpt-6.1-sol'].output, 200, '덧붙은 줄만 읽어 누적')
+    // 저장한 집계를 이어 쓰고, 지운 기록은 합계와 지문에서 함께 빠진다.
+    fs.rmSync(path.join(claudeDir, 'a.jsonl'))
+    const again = new CostScanner(cacheFile, roots)
+    assert.equal(again.totals().codex[key]['gpt-6.1-sol'].output, 200)
+    await again.scan()
+    assert.equal(again.totals().claude[key], undefined)
+    fs.writeFileSync(path.join(claudeDir, 'c.jsonl'), asst('m2', 7) + '\n')
+    await again.scan()
+    assert.equal(again.totals().claude[key]['claude-opus-5-5'].output, 7, '지운 파일이 셌던 응답은 다시 셀 수 있다')
   } finally { fs.rmSync(root, { recursive: true, force: true }) }
 })

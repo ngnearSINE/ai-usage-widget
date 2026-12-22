@@ -62,12 +62,14 @@ test('예전 Claude 카드는 CLI 조직에 이어 붙이고, 새 조직은 추�
   assert.equal(renamed.accounts[0].name, '내 Claude')
 })
 
-test('CLI 토큰이 만료돼 조직을 모르면 예전 카드를 묶지 않고 미룬다', async () => {
-  const { syncClaudeOrgAccounts } = await import('../src/common/claude-org-sync.js')
+test('CLI 로그인의 조직을 확인하지 못하면 예전 카드를 엉뚱한 조직에 묶지 않는다', () => {
   const acc = [{ id: 'claude-code', name: 'Claude Code', provider: 'claude' as const, enabled: true }]
   const orgs = [{ orgUuid: 'team-1', label: 'Claude 팀', fromCli: false }, { orgUuid: 'me-1', label: 'Claude 개인', fromCli: false }]
-  assert.equal(syncClaudeOrgAccounts(acc, [], orgs, true).changed, false)
-  assert.equal(syncClaudeOrgAccounts(acc, [], orgs, false).accounts[0].orgUuid, 'team-1', '만료가 아니면 전처럼 묶는다')
+  assert.equal(syncClaudeOrgAccounts(acc, [], orgs, { orgUuid: null }).changed, false, '모르면 미룬다')
+  assert.equal(syncClaudeOrgAccounts(acc, [], orgs.slice(0, 1), { orgUuid: null }).changed, false, '찾은 조직이 하나뿐이어도 미룬다')
+  const known = syncClaudeOrgAccounts(acc, [], orgs, { orgUuid: 'me-1' }).accounts
+  assert.deepEqual(known.map(a => [a.orgUuid, a.name]), [['me-1', 'Claude 개인'], ['team-1', 'Claude 팀']], '설정 파일에 적힌 조직에 묶는다')
+  assert.equal(syncClaudeOrgAccounts(acc, [], orgs).accounts[0].orgUuid, 'team-1', 'CLI 로그인이 없으면 찾은 조직에 묶는다')
 })
 
 test('플랜 배지: 조직 종류와 사용량 등급', () => {

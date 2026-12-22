@@ -4,6 +4,7 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import type { AccountConfig, AccountUsage } from '../common/types.js'
 import { failedUsage, iso, num, quotaFromUsed } from './usage-quota.js'
+import { findExecutable } from './platform-paths.js'
 import { msg } from '../common/i18n.js'
 
 /**
@@ -15,6 +16,7 @@ const USER_URL = 'https://api.github.com/copilot_internal/user'
 const TIMEOUT_MS = 8000
 const BRAND = { name: 'GitHub Copilot', letter: 'G', color: '#8B949E' }
 const GH_TOKEN_TTL_MS = 10 * 60e3
+const REFUSED = [401, 403, 404]
 
 export const COPILOT_TEXT = {
   notLoggedIn: msg('GitHub 로그인을 찾지 못했어요. 편집기에서 Copilot에 로그인하거나 터미널에서 gh auth login을 해 주세요'),
@@ -41,14 +43,7 @@ export function readPluginToken(files = pluginTokenFiles()): string | null {
 }
 
 /** GitHub CLI 실행 파일. */
-export function findGh(): string | null {
-  const exe = process.platform === 'win32' ? 'gh.exe' : 'gh'
-  const dirs = (process.env.PATH || '').split(path.delimiter)
-  if (process.platform === 'win32') dirs.push(path.join(process.env.ProgramFiles || 'C:\\Program Files', 'GitHub CLI'))
-  else dirs.push('/usr/local/bin', '/usr/bin', '/opt/homebrew/bin')
-  for (const d of dirs) { const p = path.join(d, exe); try { if (d && fs.statSync(p).isFile()) return p } catch { /* 없음 */ } }
-  return null
-}
+export const findGh = () => findExecutable('gh', process.platform === 'win32' ? [path.join(process.env.ProgramFiles || 'C:\\Program Files', 'GitHub CLI')] : ['/opt/homebrew/bin'])
 
 let ghCache: { at: number; token: string | null } | null = null
 /** gh auth token. 조회마다 프로그램을 띄우지 않도록 10분 기억한다(실패도 기억해 반복 실행을 막는다). */
@@ -87,18 +82,32 @@ export class CopilotClient {
   public static hasPluginLogin() { return !!readPluginToken() }
 
   public static async fetchUsage(account: AccountConfig): Promise<AccountUsage> {
-    const token = readPluginToken() || await ghToken()
-    if (!token) return failedUsage(account, BRAND, 'unauthenticated', COPILOT_TEXT.notLoggedIn)
+    // 편집기 플러그인 토큰은 로그아웃한 뒤에도 파일에 남는다. 거절되면 GitHub CLI 로그인으로 한 번 더 묻는다.
+    const plugin = readPluginToken()
     try {
-      const res = await fetch(USER_URL, {
-        headers: { Authorization: `token ${token}`, Accept: 'application/json', 'Editor-Version': 'vscode/1.96.2', 'Editor-Plugin-Version': 'copilot-chat/0.26.7', 'User-Agent': 'GitHubCopilotChat/0.26.7', 'X-Github-Api-Version': '2025-04-01' },
-        signal: AbortSignal.timeout(TIMEOUT_MS), redirect: 'error',
-      })
-      if (res.status === 401 || res.status === 403 || res.status === 404) { await res.body?.cancel().catch(() => {}); ghCache = null; return failedUsage(account, BRAND, 'error', COPILOT_TEXT.expired) }
-      if (!res.ok) { await res.body?.cancel().catch(() => {}); return failedUsage(account, BRAND, 'error', `${COPILOT_TEXT.unavailable} (HTTP ${res.status})`) }
+      let res = plugin ? await this.ask(plugin) : null
+      if (!res || REFUSED.includes(res.status)) {
+        const gh = await ghToken()
+        if (gh && gh !== plugin) {
+          await res?.body?.cancel().catch(() => {})
+          res = await this.ask(gh)
+          if (res.status === 401) ghCache = null // 만료된 토큰만 버린다. Copilot이 없는 계정(403·404)이면 조회마다 gh를 다시 띄울 까닭이 없다
+        }
+      }
+      if (!res) return failedUsage(account, BRAND, 'unauthenticated', COPILOT_TEXT.notLoggedIn)
+      if (!res.ok) await res.body?.cancel().catch(() => {})
+      if (REFUSED.includes(res.status)) return failedUsage(account, BRAND, 'error', COPILOT_TEXT.expired)
+      if (!res.ok) return failedUsage(account, BRAND, 'error', `${COPILOT_TEXT.unavailable} (HTTP ${res.status})`)
       return copilotUsageFromUser(account, await res.json())
     } catch (err: any) {
       return failedUsage(account, BRAND, 'error', err?.name === 'TimeoutError' ? msg('Copilot 응답 시간 초과') : err?.message || COPILOT_TEXT.unavailable)
     }
+  }
+
+  private static ask(token: string) {
+    return fetch(USER_URL, {
+      headers: { Authorization: `token ${token}`, Accept: 'application/json', 'Editor-Version': 'vscode/1.96.2', 'Editor-Plugin-Version': 'copilot-chat/0.26.7', 'User-Agent': 'GitHubCopilotChat/0.26.7', 'X-Github-Api-Version': '2025-04-01' },
+      signal: AbortSignal.timeout(TIMEOUT_MS), redirect: 'error',
+    })
   }
 }

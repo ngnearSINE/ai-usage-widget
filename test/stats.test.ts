@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { addUsage, buckets, dailyFromHistory, dayKey, pruneDaily, usedBetween, type DailyStore } from '../src/common/stats.js'
+import { addUsage, buckets, dailyFromHistory, pruneDaily, usedBetween, type DailyStore } from '../src/common/stats.js'
+import { dayKey } from '../src/common/time-utils.js'
 import type { HistoryPoint } from '../src/common/types.js'
 
 const at = (y: number, m: number, d: number, h = 12) => new Date(y, m - 1, d, h).getTime()

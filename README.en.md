@@ -15,7 +15,7 @@ New here? Start with the [**user guide**](docs/user-guide.en.md). It walks you t
 ## Features
 
 - **What's left, at a glance**: for each service, see what's left of the 5-hour and weekly limits (plus monthly credits for Grok), the time until each reset, and when you'll run out at your current pace.
-- **Pace tick and pace warning**: a white tick on each bar marks where you'd be if you had spread your usage evenly. If you look likely to run out before the reset, the card is highlighted.
+- **Pace tick and pace warning**: a tick on each bar marks where you'd be if you had spread your usage evenly. If you look likely to run out before the reset, the card is highlighted.
 - **Six designs, responsive layout**: Overview, Numbers, Bars, Rings, Timeline and Battery. The amount of detail and the layout adapt to the window size, its proportions and the number of services, and no scrollbars ever appear. With a single service the window shrinks to about 170×64.
 - **Taskbar docking**: drag the title bar down to the bottom of the screen and a preview appears exactly where it will fit on the taskbar; let go and it docks as a **taskbar dock**. Slide it left and right while docked, or drag it up to turn it back into a window. Click the taskbar dock once to open the **widget** (the same view as the window; close it with the ✕ button or Esc).
 - **Hover details**: hover over a bar, tick or card to see what it is, the reset time and anything left out of a small window.
@@ -27,7 +27,7 @@ New here? Start with the [**user guide**](docs/user-guide.en.md). It walks you t
 - **Right from the card**: right-click menu (refresh, basis, what to show, order, hide), drag to reorder, number keys 1–5 to resize, `Ctrl+1–6` to switch designs, the title bar menu (☰), and double-click for Focus mode (just that one service).
 - **Find a command (Ctrl+K) and Show shortcuts (?)**: type part of a service name, design or setting to focus a service, open a CLI, open a settings section and more. It uses the same command list as the ☰ menu.
 - **Web page view**: turn it on in Settings to see your usage in a browser (including phones on the same network). It shows the same cards as the window, view-only; other-device access, port and access password are set in Settings.
-- **Korean and English**: the interface is available in English and Korean. By default it follows your Windows display language (English unless it's Korean). Switch any time, without restarting, from **언어 / Language** in the title bar menu (☰) or the tray menu, or in Settings → Display.
+- **Korean and English**: the interface is available in English and Korean. By default it follows your Windows display language (English unless it's Korean). Switch any time, without restarting, from **언어 / Language** in the title bar menu (☰) or the tray menu, or in Settings → General.
 - **Handy extras**: remaining % on the tray icon, quiet hours for alerts, settings backup and restore, Click-through lock, global shortcuts (`Ctrl+Alt+U` show, `Ctrl+Alt+L` lock, `Ctrl+Alt+D` design), layout remembered per monitor setup, a subtle warning glow that shifts from yellow to red as you run low, an Always on top pin button, and a widget you can move and resize.
 - **Background**: set it like Windows Terminal, with "opacity + acrylic on/off", applied to the window, widget and Settings together. You can pick a background color too.
 
@@ -87,7 +87,7 @@ Pick the file that fits your PC from [Releases](https://github.com/ngnearSINE/ai
    sudo apt install libfuse2t64
    ```
 
-4. To show it in the app list, create a shortcut (change the file name to the one you downloaded). To start it automatically when you log in, turn on Settings → General → **Start when you log in** in the app.
+4. To show it in the app list, create a shortcut (change the file name to the one you downloaded). To start it automatically when you log in, turn on Settings → General → **Start when I sign in** in the app.
 
    ```bash
    cat > ~/.local/share/applications/ai-usage-widget.desktop <<'EOF'

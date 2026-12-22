@@ -1,14 +1,14 @@
-import fs from 'node:fs'
-import path from 'node:path'
-import os from 'node:os'
-import https from 'node:https'
-import { formatCountdown } from '../common/time-utils.js'
 import type { AccountConfig, AccountUsage } from '../common/types.js'
 import { msg } from '../common/i18n.js'
+import { cliOauthExpired, readCliOauth } from './claude-cli-refresh.js'
+import { CLAUDE_CODE_BRAND, failedUsage } from './usage-quota.js'
+import { ClaudeRateLimitError, parseClaudeDesktopLiveUsage, requestClaudeUsage } from './claude-desktop-oauth.js'
 
 export class ClaudeLocalClient {
   private static cachedUsage?: AccountUsage
   private static lastFetchTime: number = 0
+  // 429를 받으면 Retry-After가 지날 때까지 다시 부르지 않는다(그동안 Claude 앱 쪽 값으로 넘어간다).
+  private static blockedUntil = 0
 
   public static async fetchUsage(account: AccountConfig): Promise<AccountUsage> {
     const now = Date.now()
@@ -16,137 +16,35 @@ export class ClaudeLocalClient {
     if (this.cachedUsage && (now - this.lastFetchTime < 15000)) {
       return { ...this.cachedUsage, id: account.id, name: account.name }
     }
+    if (now < this.blockedUntil) return this.getFallback(account, msg('Claude 사용량 API 요청 제한으로 잠시 쉬는 중'))
 
-    const homeDir = os.homedir()
-    const credsPath = path.join(homeDir, '.claude', '.credentials.json')
-
-    if (!fs.existsSync(credsPath)) {
-      return this.getFallback(account, msg('Claude 로그인 세션 파일 없음 (~/.claude)'))
-    }
+    const oauth = readCliOauth()
+    if (!oauth) return this.getFallback(account, msg('Claude 로그인 세션 파일 없음 (~/.claude)'))
+    // 만료된 토큰은 보내지 않는다(어차피 거절된다). 대신 갱신은 조회 앞 단계(claude-cli-refresh)가 한다.
+    if (cliOauthExpired(oauth)) return this.getFallback(account, msg('Claude Code CLI 토큰이 만료됐어요. 앱이 곧 자동으로 다시 연결해요'))
 
     try {
-      const raw = fs.readFileSync(credsPath, 'utf-8')
-      const creds = JSON.parse(raw)
-      const oauth = creds.claudeAiOauth
-
-      if (!oauth || !oauth.accessToken) {
-        return this.getFallback(account, msg('Claude OAuth 토큰 누락'))
-      }
-
-      const token = oauth.accessToken
-      const subscriptionType = oauth.subscriptionType || 'Pro'
-
-      const usageData = await this.queryAnthropicUsage(token)
-      if (!usageData || !usageData.five_hour) {
-        return this.getFallback(account, msg('Anthropic 사용량 응답 오류'))
-      }
-
-      const fiveHour = usageData.five_hour
-      const sevenDay = usageData.seven_day || {}
-
-      const primaryPercent = Math.round(Number(fiveHour.utilization) || 0)
-      const weeklyPercent = Math.round(Number(sevenDay.utilization) || 0)
-
-      const primaryResetTime = fiveHour.resets_at
-      const weeklyResetTime = sevenDay.resets_at
-
-      const primaryCountdown = primaryResetTime ? formatCountdown(primaryResetTime) : '--'
-      const weeklyCountdown = weeklyResetTime ? formatCountdown(weeklyResetTime) : '--'
-
+      const res = await requestClaudeUsage(oauth.accessToken!)
+      if (typeof res === 'number') return this.getFallback(account, msg('Anthropic 사용량 응답 오류'))
+      // 응답 해석(모델 전용 주간 한도 포함)은 Claude 앱 경로·조직 조회와 같은 함수로 한다.
       const result: AccountUsage = {
-        id: account.id,
-        name: account.name || 'Claude Code',
-        provider: 'claude',
-        iconLetter: 'C',
-        brandColor: '#D97757',
-        tier: msg('{plan} (실시간 세션)', { plan: subscriptionType.toUpperCase() }),
+        ...parseClaudeDesktopLiveUsage(await res.json(), account),
+        tier: msg('{plan} (실시간 세션)', { plan: (oauth.subscriptionType || 'Pro').toUpperCase() }),
         dataSource: 'claude-cli',
-        status: 'ready',
-        primaryQuota: {
-          remainingFraction: (100 - primaryPercent) / 100,
-          percentLeft: 100 - primaryPercent,
-          percentUsed: primaryPercent,
-          resetTime: primaryResetTime,
-          resetCountdown: primaryCountdown,
-          isExhausted: primaryPercent >= 100
-        },
-        weeklyQuota: {
-          remainingFraction: (100 - weeklyPercent) / 100,
-          percentLeft: 100 - weeklyPercent,
-          percentUsed: weeklyPercent,
-          resetTime: weeklyResetTime,
-          resetCountdown: weeklyCountdown,
-          isExhausted: weeklyPercent >= 100
-        },
-        updatedAt: new Date().toISOString()
       }
 
       this.cachedUsage = result
       this.lastFetchTime = now
       return result
     } catch (err) {
+      if (err instanceof ClaudeRateLimitError) this.blockedUntil = Date.now() + err.retryAfterMs
       console.error('[ClaudeLocalClient] Error fetching usage:', err)
       return this.getFallback(account, err instanceof Error ? err.message : String(err))
     }
   }
 
-  private static queryAnthropicUsage(accessToken: string): Promise<any> {
-    return new Promise((resolve) => {
-      const req = https.request(
-        'https://api.anthropic.com/api/oauth/usage',
-        {
-          method: 'GET',
-          headers: {
-            'Authorization': `Bearer ${accessToken}`,
-            'User-Agent': 'claude-code/0.2.29',
-            'Accept': 'application/json'
-          },
-          timeout: 4000
-        },
-        (res) => {
-          let data = ''
-          res.on('data', chunk => data += chunk)
-          res.on('end', () => {
-            try {
-              if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-                const json = JSON.parse(data)
-                resolve(json)
-                return
-              }
-            } catch {}
-            resolve(null)
-          })
-        }
-      )
-
-      req.on('error', () => resolve(null))
-      req.on('timeout', () => {
-        req.destroy()
-        resolve(null)
-      })
-
-      req.end()
-    })
-  }
-
   // 조회 실패는 항상 error. customMock(프리셋 숫자)으로 정상값을 위장하지 않는다 — 사용량 모니터에서 가짜 수치는 오답보다 나쁘다
   private static getFallback(account: AccountConfig, reason: string): AccountUsage {
-    return {
-      id: account.id,
-      name: account.name || 'Claude Code',
-      provider: 'claude',
-      iconLetter: 'C',
-      brandColor: '#D97757',
-      status: 'error',
-      errorMessage: reason,
-      primaryQuota: {
-        remainingFraction: 1.0,
-        percentLeft: 100,
-        percentUsed: 0,
-        resetCountdown: '--',
-        isExhausted: false
-      },
-      updatedAt: new Date().toISOString()
-    }
+    return failedUsage(account, CLAUDE_CODE_BRAND, 'error', reason)
   }
 }

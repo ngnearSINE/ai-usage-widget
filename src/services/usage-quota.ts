@@ -7,6 +7,10 @@ export function quotaFromUsed(percentUsed: number, resetTime?: string): QuotaInf
   return { remainingFraction: (100 - used) / 100, percentLeft: 100 - used, percentUsed: used, resetTime, resetCountdown: formatCountdown(resetTime), isExhausted: used >= 100 }
 }
 
+/** 실패 카드에 쓰는 서비스 표시값(이름·글자·색). */
+export const CLAUDE_CODE_BRAND = { name: 'Claude Code', letter: 'C', color: '#D97757' }
+export const CODEX_CLI_BRAND = { name: 'Codex CLI', letter: 'X', color: '#6366F1' }
+
 /** 조회에 실패한 카드. 마지막 실측값은 상위(retainedUsage)가 '갱신 지연'으로 이어 보여 준다. */
 export function failedUsage(account: AccountConfig, brand: { name: string; letter: string; color: string }, status: 'error' | 'unauthenticated', message: string): AccountUsage {
   return {

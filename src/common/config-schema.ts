@@ -1,3 +1,4 @@
+import { SCALE_RANGE } from './widget-layout.js'
 import type { WidgetConfig } from './types.js'
 
 /**
@@ -23,7 +24,7 @@ const RULES: Partial<Record<keyof WidgetConfig, Rule>> = {
   verticalOffsetPx: num(-40, 40),
   refreshIntervalSec: num(15, 3600),
   showWeeklyLimit: bool, colorByUsage: bool, showUsedPercent: bool, alwaysOnTop: bool, showCardBackground: bool,
-  openAtLogin: bool, doubleClickToOpenPopup: bool, hideDisconnected: bool, webEnabled: bool, webRemote: bool, showResetTime: bool,
+  openAtLogin: bool, hideDisconnected: bool, webEnabled: bool, webRemote: bool, showResetTime: bool,
   showServiceName: bool, useAcrylic: bool, showPace: bool, sortLowFirst: bool, lockCards: bool, hideHeader: bool, snapEdges: bool, notifyEnabled: bool, notifyLow: bool,
   notifyPace: bool, notifyReset: bool, notifyUnused: bool, trayShowNumber: bool, clickThrough: bool, hideOnFullscreen: bool, locateOnTrayDoubleClick: bool, rememberPerMonitor: bool,
   profileScanProcesses: bool, groupAccounts: bool, maskEmail: bool,
@@ -62,7 +63,7 @@ const RULES: Partial<Record<keyof WidgetConfig, Rule>> = {
   accentColor: v => typeof v === 'string' && /^#[\da-f]{6}$/i.test(v) ? v : SKIP,
   webPort: num(1024, 65535),
   backgroundColor: v => typeof v === 'string' && /^#[\da-f]{6}$/i.test(v) ? v : v === '' || v === null ? undefined : SKIP, // '' = 고르지 않음(테마 바탕)
-  fontScale: num(80, 150), // 스케일(창 전체 확대·축소, %)
+  fontScale: num(SCALE_RANGE.min, SCALE_RANGE.max), // 스케일(창 전체 확대·축소, %)
   cardGap: num(4, 16),
   opacity: num(0, 100),
   design: oneOf('rich', 'numeral', 'bars', 'rings', 'timeline', 'battery'),

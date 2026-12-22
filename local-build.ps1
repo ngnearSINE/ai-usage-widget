@@ -6,6 +6,8 @@ try { $projectKey = ([BitConverter]::ToString($hasher.ComputeHash([Text.Encoding
 finally { $hasher.Dispose() }
 $buildRoot = Join-Path $env:USERPROFILE ('.cache/ai-usage-widget/' + $projectKey)
 New-Item -ItemType Directory -Path $buildRoot -Force | Out-Null
+# 명령 프롬프트의 자동 실행 설정(AutoRun)이 깨진 PC에서는 .cmd를 바로 부르면 성공해도 종료 코드가 1이다. /d로 그 설정을 건너뛴다.
+function Invoke-Npm { & cmd.exe /d /c npm.cmd @args }
 
 # 배포: 버전 마지막 자리를 1 올린다. package.json과 package-lock.json의 앱 버전만 바꾼다.
 if ($Release) {
@@ -38,6 +40,8 @@ if ($LASTEXITCODE -ne 0 -or !$lockHash) { throw '의존성 목록을 읽지 못�
 $receipt = Join-Path $buildRoot 'dependency.sha256'
 $needsInstall = !(Test-Path -LiteralPath (Join-Path $buildRoot 'node_modules/electron/dist/electron.exe'))
 if (!(Test-Path -LiteralPath $receipt) -or (Get-Content -LiteralPath $receipt -Raw).Trim() -ne $lockHash) { $needsInstall = $true }
+# 프로젝트에서 지운 파일이 캐시에 남아 빌드에 섞이지 않게, 소스 폴더는 비우고 복사한다.
+foreach ($stale in @('src','test','tools','public')) { Remove-Item -LiteralPath (Join-Path $buildRoot $stale) -Recurse -Force -ErrorAction SilentlyContinue }
 foreach ($entry in @('src','native','tools','public','test','index.html','tsconfig.json','vite.config.ts','electron-builder.json','package.json','package-lock.json','CHANGELOG.md','CHANGELOG.en.md')) {
   Copy-Item -LiteralPath (Join-Path $sourceRoot $entry) -Destination $buildRoot -Recurse -Force
 }
@@ -65,12 +69,15 @@ $env:TEMP = $buildTemp
 $env:TMP = $buildTemp
 try {
   if ($needsInstall) {
-    & npm.cmd ci --no-audit --no-fund
+    Invoke-Npm ci --no-audit --no-fund
     if ($LASTEXITCODE -ne 0) { throw '의존성을 설치하지 못했습니다.' }
     Set-Content -LiteralPath $receipt -Value $lockHash -Encoding Ascii
   }
   for ($try = 1; $try -le 4; $try++) {
-    $buildLog = (& npm.cmd run build 2>&1 | Out-String)
+    # Windows PowerShell은 명령이 표준 오류로 한 줄만 써도 'Stop'에서 멈춘다. 성공 여부는 종료 코드로만 본다.
+    $ErrorActionPreference = 'Continue'
+    $buildLog = (Invoke-Npm run build 2>&1 | Out-String)
+    $ErrorActionPreference = 'Stop'
     Write-Host $buildLog
     if ($LASTEXITCODE -eq 0 -or $buildLog -notmatch 'CVT1108') { break }
     Write-Warning ('C# 컴파일 임시 파일 오류(CVT1108) — 다시 시도합니다(' + $try + '/4)')
@@ -79,16 +86,16 @@ try {
   if ($LASTEXITCODE -ne 0) { throw '빌드하지 못했습니다. 이 캐시에서 실행 중인 위젯이 있으면 트레이에서 종료한 뒤 다시 시도해 주세요.' }
   if ($Release) {
     # 테스트가 실패하면 배포본을 만들지 않는다.
-    & npm.cmd test
+    Invoke-Npm test
     if ($LASTEXITCODE -ne 0) { throw '테스트가 실패해 배포본을 만들지 않았습니다.' }
     $out = Join-Path $buildRoot 'dist-release'
     if (Test-Path -LiteralPath $out) { Get-ChildItem -LiteralPath $out -File | Where-Object { $_.Name -like 'AI Usage Widget*' } | Remove-Item -Force }
-    $builder = Join-Path $buildRoot 'node_modules/.bin/electron-builder.cmd'
-    & $builder --win --publish never
+    $builder = Join-Path $buildRoot 'node_modules/electron-builder/cli.js'
+    & node $builder --win --publish never
     if ($LASTEXITCODE -ne 0) {
       # 실행 파일 정보·아이콘 편집 도구(winCodeSign)는 심볼릭 링크 권한이 없으면 풀리지 않는다. 그때는 편집 없이 만든다.
       Write-Warning '실행 파일 아이콘·정보 편집에 실패해 편집 없이 다시 만듭니다.'
-      & $builder --win --publish never --config.win.signAndEditExecutable=false
+      & node $builder --win --publish never --config.win.signAndEditExecutable=false
       if ($LASTEXITCODE -ne 0) { throw '배포본을 만들지 못했습니다.' }
     }
     $artifacts = @(Get-ChildItem -LiteralPath $out -File | Where-Object { $_.Name -like ('AI Usage Widget*' + $releaseVersion + '*') -and $_.Extension -in '.exe', '.zip' })
@@ -101,7 +108,7 @@ try {
     # 성공했을 때만 프로젝트의 버전 파일을 새 버전으로 맞춘다.
     Set-ReleaseVersion $sourceRoot $releaseVersion | Out-Null
   } elseif ($Package) {
-    & (Join-Path $buildRoot 'node_modules/.bin/electron-builder.cmd') --win --dir --config.win.signAndEditExecutable=false
+    & node (Join-Path $buildRoot 'node_modules/electron-builder/cli.js') --win --dir --config.win.signAndEditExecutable=false
     if ($LASTEXITCODE -ne 0) { throw '로컬 실행 패키지를 만들지 못했습니다.' }
     Write-Host (Join-Path $buildRoot 'dist-release/win-unpacked/AI Usage Widget.exe')
   } elseif (!$BuildOnly) {

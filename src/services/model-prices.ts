@@ -1,6 +1,6 @@
 import fs from 'node:fs'
-import path from 'node:path'
 import type { ModelPrice, PriceTable } from '../common/cost.js'
+import { writeFileAtomic } from './file-write.js'
 
 /**
  * 모델 가격표. LiteLLM이 공개하는 가격표(model_prices_and_context_window.json)를 하루에 한 번 받아,
@@ -48,9 +48,7 @@ export class ModelPrices {
         const prices = pickPrices(await res.json() as Record<string, any>)
         if (Object.keys(prices).length < 10) return
         this.saved = { at: new Date().toISOString(), prices }
-        fs.mkdirSync(path.dirname(this.file), { recursive: true })
-        fs.writeFileSync(`${this.file}.tmp`, JSON.stringify(this.saved))
-        fs.renameSync(`${this.file}.tmp`, this.file)
+        writeFileAtomic(this.file, JSON.stringify(this.saved))
       } catch (err) { console.warn('[Cost] 가격표를 받지 못했어요', err) } // i18n-ok
     })().finally(() => { this.loading = null })
     return this.loading

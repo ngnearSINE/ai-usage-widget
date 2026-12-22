@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { isInvalidGrant, RefreshTracker, refreshDecision, writeJsonAtomic, type RefreshResult } from './token-refresh.js'
+import { flushLoginFile, isInvalidGrant, RefreshTracker, refreshDecision, saveLoginFile, type RefreshResult } from './token-refresh.js'
 
 /**
  * Grok CLI 토큰을 만료된 뒤에만 대신 갱신한다(공통 규칙은 token-refresh).
@@ -54,6 +54,7 @@ export function refreshGrokTokenIfExpired(file: string): Promise<RefreshResult> 
 
 async function run(file: string): Promise<RefreshResult> {
   let raw: Record<string, GrokAuthEntry>, stat: fs.Stats
+  await flushLoginFile(file).catch(() => {})
   try { stat = fs.statSync(file); raw = JSON.parse(fs.readFileSync(file, 'utf8')) } catch { return 'none' }
   const found = grokRefreshEntry(raw)
   if (!found) return 'none'
@@ -71,8 +72,6 @@ async function run(file: string): Promise<RefreshResult> {
   const j = await res.json() as { access_token?: unknown; refresh_token?: unknown; expires_in?: unknown }
   if (typeof j.access_token !== 'string' || typeof j.expires_in !== 'number') return tracker.fail(file)
   // 읽은 뒤 CLI가 파일을 바꿨으면 그쪽 토큰을 살린다(덮어쓰지 않는다).
-  const now = fs.statSync(file)
-  if (now.mtimeMs !== stat.mtimeMs || now.size !== stat.size) return 'wait'
-  writeJsonAtomic(file, { ...raw, [name]: grokNextEntry(entry, { access_token: j.access_token, refresh_token: typeof j.refresh_token === 'string' ? j.refresh_token : undefined, expires_in: j.expires_in }) })
-  return tracker.ok(file)
+  const next = grokNextEntry(entry, { access_token: j.access_token, refresh_token: typeof j.refresh_token === 'string' ? j.refresh_token : undefined, expires_in: j.expires_in })
+  return await saveLoginFile(file, { ...raw, [name]: next }, stat.mtimeMs) ? tracker.ok(file) : 'wait'
 }

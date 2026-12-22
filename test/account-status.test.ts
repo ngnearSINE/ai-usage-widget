@@ -1,10 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import type { AccountUsage, QuotaInfo } from '../src/common/types.js'
+import type { AccountUsage, AppState, QuotaInfo } from '../src/common/types.js'
 import { accountGroups, clusterByGroup, nextAccount, pickRecommended } from '../src/common/account-groups.js'
 import { cardStatus, resetWhen } from '../src/common/status.js'
 import { serviceModel } from '../src/common/usage-model.js'
-import { maskText } from '../src/common/privacy.js'
+import { maskEmails, maskName, maskState } from '../src/common/privacy.js'
 
 // 리셋 표기는 PC의 현지 시각을 쓰므로 기준도 현지 시각으로 만든다(CI는 UTC).
 const NOW = new Date(2026, 10, 10, 12, 0).getTime()
@@ -31,6 +31,13 @@ test('추천: 모두 20% 이상이면 주간 리셋이 하루 안에 오는 계�
 test('추천: 모두 바닥났거나 값이 없으면 고르지 않는다', () => {
   assert.equal(pickRecommended([acc('a', 'claude', 0, 50), acc('b', 'claude', 40, 0)], NOW), null)
   assert.equal(pickRecommended([acc('a', 'claude', 40, 50, undefined, { status: 'error' })], NOW), null)
+})
+
+test('추천: 갱신 지연은 한 시간 안의 값만 믿는다', () => {
+  const stale = (min: number) => acc('b', 'claude', 100, 100, undefined, { status: 'stale', updatedAt: new Date(NOW - min * 60e3).toISOString() })
+  const fresh = acc('a', 'claude', 30, 30)
+  assert.equal(pickRecommended([fresh, stale(10)], NOW)?.id, 'b')
+  assert.equal(pickRecommended([fresh, stale(120)], NOW)?.id, 'a', '오래 끊긴 계정은 리셋 시각이 지나 가득 찬 것처럼 보일 뿐이다')
 })
 
 test('묶음: 계정이 둘 이상인 서비스만, 직접 넣는 카드는 빼고, 같은 서비스를 붙여 놓는다', () => {
@@ -71,12 +78,28 @@ test('리셋 표기: 오늘·내일은 단어로, 일주일 안은 요일, 넘�
   assert.equal(resetWhen(3 * H, NOW).both, '오늘 15:00 · 3시간 0분 후')
 })
 
-test('이메일 가리기: 이메일과 자동 이름의 끝 칸만 줄이고, 끄면 그대로', () => {
-  assert.equal(maskText('superrogin@gmail.com', true), 's···@g···')
-  assert.equal(maskText('Claude 개인 · superrogin', true), 'Claude 개인 · s···')
-  assert.equal(maskText('개인 · superrogin@gmail.com', true), '개인 · s···@g···')
-  assert.equal(maskText('회사 Claude', true), '회사 Claude')
-  assert.equal(maskText('Claude 개인 · superrogin', false), 'Claude 개인 · superrogin')
+test('이메일 가리기: 이메일과 자동 이름의 끝 칸(공백·한글 포함)만 줄인다', () => {
+  assert.equal(maskName('sunnyday@gmail.com'), 's···@g···')
+  assert.equal(maskName('Claude 개인 · sunnyday'), 'Claude 개인 · s···')
+  assert.equal(maskName('Claude 팀 · Coral Robotics'), 'Claude 팀 · C···')
+  assert.equal(maskName('Claude 팀 · 로봇연구소'), 'Claude 팀 · 로···')
+  assert.equal(maskName('회사 Claude'), '회사 Claude')
+  assert.equal(maskEmails('sunnyday@gmail.com 로그인이 만료됐어요'), 's···@g··· 로그인이 만료됐어요')
+})
+
+test('이메일 가리기: 화면으로 보내는 상태 어디에도 원문이 남지 않고(이름 바꾸기 칸만 예외), 끄면 그대로', () => {
+  const s = {
+    config: { maskEmail: true }, accounts: [{ id: 'a', name: 'Claude 팀 · Coral Robotics', provider: 'claude', enabled: true }],
+    usages: [{ id: 'a', name: 'Claude 팀 · Coral Robotics', email: 'sunnyday@gmail.com', tier: '팀 · Coral Robotics', errorMessage: 'sunnyday@gmail.com 거부' },
+      { id: 'c', name: 'Cursor', tier: 'Cursor · 무제한' }],
+  } as unknown as AppState
+  const out = maskState(s)
+  assert.doesNotMatch(JSON.stringify(out.usages), /sunnyday|Coral/)
+  assert.equal(out.usages[0].tier, '팀 · C···')
+  assert.equal(out.usages[1].tier, 'Cursor · 무제한', '다른 서비스의 플랜 이름은 그대로')
+  assert.equal(out.accounts[0].name, 'Claude 팀 · C···')
+  assert.equal(out.accounts[0].fullName, 'Claude 팀 · Coral Robotics')
+  assert.equal(maskState({ ...s, config: { maskEmail: false } } as unknown as AppState).usages[0].name, 'Claude 팀 · Coral Robotics')
 })
 
 import { pushRecent, rankCommands } from '../src/common/command-match.js'

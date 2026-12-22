@@ -65,6 +65,10 @@ namespace FluentFlyoutDocker
         const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
         [DllImport("winmm.dll")]
         static extern uint timeBeginPeriod(uint period);
+        [DllImport("winmm.dll")]
+        static extern uint timeEndPeriod(uint period);
+        [DllImport("user32.dll")]
+        static extern bool IsZoomed(IntPtr hWnd);
 
         [DllImport("user32.dll", SetLastError = true)]
         static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
@@ -328,6 +332,11 @@ namespace FluentFlyoutDocker
                 return false;
             }
 
+            // 최대화한 보통 창은 전체 화면이 아니다. 작업 표시줄이 없는 모니터에서는 최대화만 해도 모니터를 다 덮는다
+            // (브라우저의 F11·게임은 제목줄(WS_CAPTION)을 떼므로 계속 전체 화면으로 본다).
+            const int WS_CAPTION = 0x00C00000;
+            if (IsZoomed(fg) && (GetWindowLong(fg, GWL_STYLE) & WS_CAPTION) == WS_CAPTION) return false;
+
             RECT winRect;
             if (!GetWindowRect(fg, out winRect)) return false;
 
@@ -349,12 +358,13 @@ namespace FluentFlyoutDocker
                 && winRect.Bottom >= mi.rcMonitor.Bottom;
         }
 
-        // 커서가 위젯 영역 안이고, 그 지점의 최상위 창이 작업표시줄(=위젯이 실제로 보이는 상태)인지
+        // 위젯이 보이고, 커서가 그 영역 안이고, 그 지점의 최상위 창이 작업표시줄(=위젯이 실제로 보이는 상태)인지.
+        // 숨은 창도 자리는 그대로라 보임을 따로 본다(숨긴 자리를 누르면 팝업이 열리던 문제).
         static bool IsCursorOnWidget(IntPtr widget, IntPtr taskbar)
         {
             POINT p;
             RECT r;
-            return GetCursorPos(out p) && GetWindowRect(widget, out r)
+            return IsWindowVisible(widget) && GetCursorPos(out p) && GetWindowRect(widget, out r)
                 && p.X >= r.Left && p.X < r.Right && p.Y >= r.Top && p.Y < r.Bottom
                 && GetAncestor(WindowFromPoint(p), GA_ROOT) == taskbar;
         }
@@ -372,6 +382,13 @@ namespace FluentFlyoutDocker
             if (streamTag != null) { WriteLocked("S " + streamTag + " " + line); return; }
             Console.WriteLine(line);
         }
+        /** Windows 설정의 '기본 Windows 모드'가 밝은 쪽인지(작업 표시줄 색). 앱 모드와 따로 고를 수 있어 직접 읽는다. */
+        static bool TaskbarIsLight()
+        {
+            object v = Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "SystemUsesLightTheme", 0);
+            return v is int && (int)v != 0;
+        }
+        static string TaskbarTheme() { return TaskbarIsLight() ? "TASKBAR_LIGHT" : "TASKBAR_DARK"; }
         static void EmitFlush() { if (captured == null && streamTag == null) Console.Out.Flush(); }
         static void WriteLocked(string line)
         {
@@ -469,15 +486,6 @@ namespace FluentFlyoutDocker
                 if (!IsWindow(hwnd)) return 4;
                 SendMessage(hwnd, WM_NCACTIVATE, new IntPtr(1), IntPtr.Zero);
                 return 0;
-            }
-
-            // backdrop <hwnd> <none|acrylic>: DWM 시스템 backdrop만 바꾼다. 프레임 확장은 그대로라 none이면 흐림 없이 비친다.
-            if (action == "backdrop" && args.Length >= 3)
-            {
-                IntPtr hwnd = ParseHwnd(args[1]);
-                if (!IsWindow(hwnd)) return 4;
-                int type = args[2] == "acrylic" ? 3 : 1;
-                return DwmSetWindowAttribute(hwnd, 38, ref type, 4) == 0 ? 0 : 1;
             }
 
             // usableright <l,t,r,b>: 그 모니터 작업표시줄에서 위젯이 쓸 수 있는 오른쪽 끝(알림 영역 왼쪽)의 화면 x(물리 픽셀).
@@ -598,10 +606,9 @@ namespace FluentFlyoutDocker
                     return 2;
                 }
 
-                // 도킹 전 Electron HWND의 실제 physical rect 획득 (DPI 재계산 왜곡 방지)
+                // 도킹 전 창 자리(진단 출력용)
                 RECT origRect;
                 GetWindowRect(childHwnd, out origRect);
-                int existingNativeWidth = origRect.Right - origRect.Left;
 
                 // GetClientRect로 실제 Taskbar Client 크기 조회
                 RECT tbClientRect;
@@ -835,7 +842,8 @@ namespace FluentFlyoutDocker
 
                 bool lastState = false;
                 bool first = true;
-                while (true)
+                // 앱이 갑자기 끝나면 함께 끝난다(혼자 남아 설치 폴더의 파일을 잡고 있지 않게).
+                while (widgetHwnd == IntPtr.Zero || IsWindow(widgetHwnd))
                 {
                     bool current = IsForegroundFullscreen(widgetHwnd);
                     if (first || current != lastState)
@@ -847,13 +855,15 @@ namespace FluentFlyoutDocker
                     }
                     Thread.Sleep(interval);
                 }
+                return 0;
             }
 
             // ==========================================
             // 7. WATCH: (도킹 모드 전용 상주 워처) 클릭 감지 + 도킹 유실 감지를 단일 프로세스에서 수행
             // 인자: watch <childHwnd> <expectedTaskbarHwnd>
-            // 출력: CLICK (반복), DOCK_LOST (1회 출력 후 종료)
+            // 출력: CLICK (반복), TASKBAR_LIGHT·TASKBAR_DARK (처음과 바뀔 때), DOCK_LOST (1회 출력 후 종료)
             // ==========================================
+            else if (action == "taskbartheme") { Emit(TaskbarTheme()); return 0; }
             else if (action == "pointerwatch")
             {
                 // 창 바깥에서 버튼을 놓아도 제스처를 종료한다. 좌표는 물리 픽셀이며 Electron에서 DIP로 변환한다.
@@ -879,14 +889,24 @@ namespace FluentFlyoutDocker
             {
                 IntPtr widget = ParseHwnd(args[1]);
                 IntPtr taskbar = ParseHwnd(args[2]);
-                timeBeginPeriod(1);
+                // 커서가 위젯 가까이 있을 때만 촘촘히(16ms) 본다. 멀리 있을 때까지 종일 그렇게 돌면 CPU가 쉬지 못한다.
+                const int NearPx = 400, NearMs = 16, FarMs = 50;
+                bool near = false;
                 bool previousDown = false;
                 bool pressedOnWidget = false;
                 bool dragging = false;
                 POINT pressPoint = new POINT();
+                string theme = null;
+                int themeCheckedAt = 0;
 
                 while (IsWindow(widget))
                 {
+                    if (theme == null || unchecked(Environment.TickCount - themeCheckedAt) >= 1000)
+                    {
+                        themeCheckedAt = Environment.TickCount;
+                        string now = TaskbarTheme();
+                        if (now != theme) { theme = now; Emit(theme); EmitFlush(); }
+                    }
                     if (!IsWindow(taskbar) || GetParent(widget) != taskbar)
                     {
                         Emit("DOCK_LOST");
@@ -919,7 +939,12 @@ namespace FluentFlyoutDocker
                     }
 
                     previousDown = down;
-                    Thread.Sleep(16);
+                    POINT at;
+                    RECT wr;
+                    bool nowNear = pressedOnWidget && down || GetCursorPos(out at) && GetWindowRect(widget, out wr)
+                        && at.X >= wr.Left - NearPx && at.X < wr.Right + NearPx && at.Y >= wr.Top - NearPx && at.Y < wr.Bottom + NearPx;
+                    if (nowNear != near) { near = nowNear; if (near) timeBeginPeriod(1); else timeEndPeriod(1); }
+                    Thread.Sleep(near ? NearMs : FarMs);
                 }
 
                 return 0;

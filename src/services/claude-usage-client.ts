@@ -2,25 +2,14 @@ import type { AccountConfig, AccountUsage } from '../common/types.js'
 import { ClaudeLocalClient } from './claude-local-client.js'
 import { ClaudeDesktopClient } from './claude-desktop-client.js'
 import { msg } from '../common/i18n.js'
+import { CLAUDE_CODE_BRAND, failedUsage } from './usage-quota.js'
 
 type UsageSources = {
   cli: () => Promise<AccountUsage>
   desktop: () => AccountUsage | Promise<AccountUsage>
 }
 
-function sourceError(account: AccountConfig, reason: string): AccountUsage {
-  return {
-    id: account.id,
-    name: account.name || 'Claude Code',
-    provider: 'claude',
-    iconLetter: 'C',
-    brandColor: '#D97757',
-    status: 'error',
-    errorMessage: reason,
-    primaryQuota: { remainingFraction: 1, percentLeft: 100, percentUsed: 0, resetCountdown: '--' },
-    updatedAt: new Date().toISOString()
-  }
-}
+const sourceError = (account: AccountConfig, reason: string): AccountUsage => failedUsage(account, CLAUDE_CODE_BRAND, 'error', reason)
 
 export async function fetchClaudeUsage(account: AccountConfig, sources: UsageSources = {
   cli: () => ClaudeLocalClient.fetchUsage(account),

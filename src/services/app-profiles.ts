@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn } from 'node:child_process'
-import { appDataDir } from './platform-paths.js'
+import { appDataDir, powershellExe } from './platform-paths.js'
 import type { ProfileApp, ProfileInfo, ProfileLearned, ProfileSource } from '../common/types.js'
 
 /**
@@ -71,7 +71,6 @@ export const SIGNATURES: Signature[] = [
     },
   },
 ]
-const signature = (app: ProfileApp) => SIGNATURES.find(s => s.app === app)!
 
 /** 경로 비교용 열쇠: 절대 경로, 끝의 구분자 없음, Windows는 대소문자 무시. */
 export function pathKey(p: string, platform = process.platform): string {
@@ -79,11 +78,18 @@ export function pathKey(p: string, platform = process.platform): string {
   return platform === 'win32' ? r.toLowerCase() : r
 }
 
-/** Windows Store 앱 패키지 폴더 중 서명의 패키지 이름에 맞는 것. */
+/** Windows Store 앱 패키지 폴더 중 서명의 패키지 이름에 맞는 것. 폴더 하나를 볼 때마다 묻는데 목록은 앱을 설치·삭제할 때만 바뀌므로 변경 시각으로 기억한다. */
+const packageMemo = new Map<string, { mtimeMs: number; dirs: string[] }>()
 function storePackages(sig: Signature, env: NodeJS.ProcessEnv): string[] {
   if (!sig.storePackage || !env.LOCALAPPDATA) return []
-  const root = path.join(env.LOCALAPPDATA, 'Packages')
-  try { return fs.readdirSync(root, { withFileTypes: true }).filter(e => e.isDirectory() && sig.storePackage!.test(e.name)).map(e => path.join(root, e.name)) } catch { return [] }
+  const root = path.join(env.LOCALAPPDATA, 'Packages'), id = `${sig.app}:${root}`
+  try {
+    const { mtimeMs } = fs.statSync(root), hit = packageMemo.get(id)
+    if (hit?.mtimeMs === mtimeMs) return hit.dirs
+    const dirs = fs.readdirSync(root, { withFileTypes: true }).filter(e => e.isDirectory() && sig.storePackage!.test(e.name)).map(e => path.join(root, e.name))
+    packageMemo.set(id, { mtimeMs, dirs })
+    return dirs
+  } catch { return [] }
 }
 
 /**
@@ -171,10 +177,9 @@ export function runningUserDataDirs(platform = process.platform): Promise<string
   // 명령줄만 한 줄씩 받는다(UTF-8로 한글 경로 보존). 다른 정보는 읽지 않는다.
   const script = `$ErrorActionPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.Encoding]::UTF8
     Get-CimInstance Win32_Process -Filter "CommandLine LIKE '%--user-data-dir%'" | ForEach-Object { $_.CommandLine }`
-  const exe = process.env.SystemRoot ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe') : 'powershell.exe'
   return new Promise(resolve => {
     let text = ''
-    const child = spawn(exe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+    const child = spawn(powershellExe(), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
       { windowsHide: true, timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] })
     child.stdout.on('data', c => { text += c.toString('utf8'); if (text.length > 4e6) child.kill() })
     child.on('error', () => resolve([]))
@@ -230,7 +235,8 @@ export interface ProfileOptions { added: string[]; excluded: string[]; learned: 
 const MAX_LEARNED = 64
 // 브라우저·WebView2가 쓰는 데이터 폴더(Chrome·Edge 'User Data', 앱에 들어 있는 'EBWebView')는 기억하지 않는다.
 const BROWSER_DATA = /^(user data|ebwebview)$/i
-const PROCESS_SCAN_MS = 2 * 60e3
+// 프로그램 살피기는 PowerShell을 띄워 몇 초 걸린다. 새 프로필은 어쩌다 생기고 '다시 찾기'·폴더 추가는 바로 살피므로 드물게 한다.
+const PROCESS_SCAN_MS = 15 * 60e3
 const LIST_TTL_MS = 5e3
 
 export class AppProfiles {
@@ -250,16 +256,30 @@ export class AppProfiles {
 
   /**
    * 실행 중인 프로그램을 살펴 새 `--user-data-dir`를 기억하고, 사라진 폴더는 잊는다. 기억 목록이 바뀌었으면 새 목록을, 아니면 null.
-   * 프로그램 살피기는 2분에 한 번(force면 바로). 추가한 상위 폴더도 이때 다시 훑는다.
+   * 프로그램 살피기는 15분에 한 번(force면 바로). 추가한 상위 폴더도 이때 다시 훑는다.
    */
   static refresh(force = false): Promise<ProfileLearned[] | null> {
-    this.pending ||= this.doRefresh(force).finally(() => { this.pending = null })
+    // 도는 중인 살피기는 바뀌기 전 설정으로 시작했다. 바로 다시 찾으라는 요청은 버리지 않고 끝난 뒤 이어서 한다.
+    if (this.pending) return force ? this.pending.then(() => this.refresh(true)) : this.pending
+    this.pending = this.doRefresh(force).finally(() => { this.pending = null })
     return this.pending
+  }
+
+  /** 기억한 폴더가 아직 있는지. Store 앱에 준 AppData 폴더는 패키지 안에 만들어지므로 그 자리도 본다. */
+  private static exists(dir: string) { return isDir(dir) || SIGNATURES.some(s => storeRedirects(dir, s).some(isDir)) }
+  /** 로그인된 프로필로 확인된 폴더인지(기억할 자리가 모자랄 때 먼저 남긴다). */
+  private static isProfile(dir: string) { return SIGNATURES.some(s => [dir, ...storeRedirects(dir, s)].some(d => s.matches(d, process.platform))) }
+  /** 자동화 브라우저의 임시 폴더가 쌓여도 진짜 프로필이 밀려나지 않게, 넘칠 때는 확인된 것부터 남긴다. */
+  private static trim(list: ProfileLearned[]): ProfileLearned[] {
+    if (list.length <= MAX_LEARNED) return list
+    const real = list.filter(l => this.isProfile(l.dir)), rest = list.filter(l => !real.includes(l))
+    const keep = new Set([...real, ...rest].slice(0, MAX_LEARNED))
+    return list.filter(l => keep.has(l))
   }
 
   private static async doRefresh(force: boolean): Promise<ProfileLearned[] | null> {
     const before = JSON.stringify(this.opts.learned)
-    let learned = this.opts.learned.filter(l => isDir(l.dir))
+    let learned = this.opts.learned.filter(l => this.exists(l.dir))
     const due = force || Date.now() - this.lastProcessScan >= PROCESS_SCAN_MS
     if (due) {
       this.lastProcessScan = Date.now()
@@ -275,10 +295,10 @@ export class AppProfiles {
         }
       }
     }
-    learned = learned.slice(0, MAX_LEARNED)
+    learned = this.trim(learned)
+    this.cache = null // 조회할 때마다 목록을 새로 만든다(그사이에는 known()이 이것을 그대로 쓴다)
     if (JSON.stringify(learned) === before) return null
     this.opts = { ...this.opts, learned }
-    this.cache = null
     return learned
   }
 
@@ -308,7 +328,7 @@ export class AppProfiles {
     const now = new Date().toISOString()
     const fresh = found.filter(f => !known.has(pathKey(f.dir)))
     const uniq = [...new Map(fresh.map(f => [pathKey(f.dir), f])).values()]
-    const learned = [...uniq.map(f => ({ dir: f.dir, via: 'deep' as const, seenAt: now })), ...this.opts.learned].slice(0, MAX_LEARNED)
+    const learned = this.trim([...uniq.map(f => ({ dir: f.dir, via: 'deep' as const, seenAt: now })), ...this.opts.learned])
     this.opts = { ...this.opts, learned }
     this.cache = null
     return { added: uniq.length, learned }
@@ -319,6 +339,9 @@ export class AppProfiles {
     if (!this.cache || Date.now() - this.cache.at > LIST_TTL_MS) this.cache = { at: Date.now(), list: this.build() }
     return this.cache.list.filter(p => (!app || p.app === app) && (withExcluded || !p.excluded))
   }
+
+  /** 지난 조회에서 만든 목록(제외한 것도 포함). 화면 상태를 만들 때마다 디스크를 훑지 않게 이것을 쓴다. */
+  static known(): ProfileInfo[] { return this.cache?.list ?? this.list(undefined, true) }
 
   /** 이 폴더 아래(Store 앱이 옮겨 쓴 자리 포함)에서 찾은 프로필. 제외한 것도 포함. */
   static under(root: string, platform = process.platform): ProfileInfo[] {
@@ -355,5 +378,5 @@ export class AppProfiles {
   }
 
   /** 시험용: 상태를 처음으로 되돌린다. */
-  static reset() { this.opts = { added: [], excluded: [], learned: [], scanProcesses: true }; this.cache = null; this.addedFound.clear(); this.lastProcessScan = 0; memo.clear() }
+  static reset() { this.opts = { added: [], excluded: [], learned: [], scanProcesses: true }; this.cache = null; this.addedFound.clear(); this.lastProcessScan = 0; memo.clear(); packageMemo.clear() }
 }

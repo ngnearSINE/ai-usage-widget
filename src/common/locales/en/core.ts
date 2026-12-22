@@ -3,7 +3,6 @@ export const EN_CORE: Record<string, string> = {
   '시스템 따라': 'Use system language',
   '창·작업 표시줄 독 표시/숨김': 'Show/hide window or taskbar dock',
   '위젯 열기': 'Open widget',
-  'Windows를 켤 때 함께 시작': 'Start with Windows',
   '지금 새로고침': 'Refresh now',
   '종료': 'Quit',
   'AI 토큰 사용량 위젯': 'AI Token Usage Widget',

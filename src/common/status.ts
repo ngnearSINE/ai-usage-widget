@@ -1,6 +1,7 @@
 import type { AccountUsage } from './types.js'
 import { locale, tr } from './i18n.js'
 import { staleNotice } from './stale-notice.js'
+import { clockText } from './time-utils.js'
 import { fmtDuration, paceWarning, windowsOf, type ServiceModel } from './usage-model.js'
 
 /**
@@ -55,9 +56,8 @@ export function cardStatus(u: AccountUsage, m: ServiceModel, warn: number, crit:
 export function resetWhen(ms: number, now = Date.now()): { at: string; left: string; both: string } {
   const d = new Date(now + ms), today = new Date(now)
   const dayDiff = Math.round((new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime() - new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()) / 86400e3)
-  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
   const dow = d.toLocaleDateString(locale(), { weekday: 'short' })
   const day = dayDiff === 0 ? tr('오늘') : dayDiff === 1 ? tr('내일') : dayDiff < 7 ? dow : `${d.getMonth() + 1}/${d.getDate()}(${dow})`
-  const at = `${day} ${hm}`, left = tr('{d} 후', { d: fmtDuration(ms) })
+  const at = `${day} ${clockText(d)}`, left = tr('{d} 후', { d: fmtDuration(ms) })
   return { at, left, both: `${at} · ${left}` }
 }

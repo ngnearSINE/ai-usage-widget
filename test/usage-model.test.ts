@@ -76,3 +76,11 @@ test('리셋 시각이 지난 한도는 새로 채워진 것으로 본다', () =
   assert.equal(w.left, 100)
   assert.equal(w.resetMs, null)
 })
+
+test('thresholds: 기본 20·10, 주의는 1~60, 위험은 0~주의로 자른다', async () => {
+  const { thresholds } = await import('../src/common/usage-model.js')
+  assert.deepEqual(thresholds({}), { warn: 20, crit: 10 })
+  assert.deepEqual(thresholds({ warnPercent: 80, critPercent: 70 }), { warn: 60, crit: 60 })
+  assert.deepEqual(thresholds({ warnPercent: 0, critPercent: -5 }), { warn: 1, crit: 0 })
+  assert.deepEqual(thresholds({ warnPercent: 15, critPercent: 30 }), { warn: 15, crit: 15 })
+})

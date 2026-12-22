@@ -11,8 +11,16 @@ export interface BarStop { at: number; color: string }
 export const DEFAULT_BAR_STOPS: BarStop[] = [{ at: 100, color: 'brand' }, { at: 50, color: 'brand' }, { at: 20, color: 'warn' }, { at: 10, color: 'danger' }, { at: 0, color: 'danger' }]
 export interface BarColorOptions { on: boolean; mode?: ColorMode; warn: number; crit: number; stops?: BarStop[] }
 
+/** 기본 강조색. */
+export const DEFAULT_ACCENT = '#8cbbff'
+/** 설정·계정에서 온 색을 CSS에 넣어도 되는지 확인한다('#rrggbb'만). 아니면 fallback. */
+export const hexColor = (value?: string, fallback = DEFAULT_ACCENT) => /^#[\da-f]{6}$/i.test(value || '') ? value! : fallback
+
+/** 서비스를 나타내는 색: 직접 정한 평소 색(ownColor가 만든 CSS 값)이 있으면 그것, 없으면 브랜드 색. */
+export const usageColor = (u?: { barColor?: string; brandColor?: string }, fallback = DEFAULT_ACCENT) => u?.barColor || hexColor(u?.brandColor, fallback)
+
 /** 색 점 하나의 CSS 색. */
-export const stopColor = (c: string, base: string) => c === 'brand' ? base : c === 'warn' ? 'var(--warn)' : c === 'danger' ? 'var(--danger)' : /^#[\da-f]{6}$/i.test(c) ? c : base
+export const stopColor = (c: string, base: string) => c === 'brand' ? base : c === 'warn' ? 'var(--warn)' : c === 'danger' ? 'var(--danger)' : hexColor(c, base)
 
 /** 저장된 색 점을 쓸 수 있게 정리: 위치 0~100, 위치 순(높은 남은 양부터), 2개 이상. */
 export function normalizeStops(stops?: BarStop[]): BarStop[] {
@@ -37,7 +45,7 @@ export function gradientColor(left: number, base: string, stops?: BarStop[], mod
 }
 
 /** 부드럽게 섞기 시작하는 남은 양(%). 주의 기준이 이보다 높으면 주의 기준 바로 위에서 시작한다. */
-export const SMOOTH_START = 50
+const SMOOTH_START = 50
 
 export function barColor(left: number, base: string, o: BarColorOptions): string {
   if (!o.on) return base
@@ -54,13 +62,6 @@ export function barColor(left: number, base: string, o: BarColorOptions): string
   }
   if (left >= warn) return mix('var(--warn)', base, (top - left) / (top - warn))
   return mix('var(--danger)', 'var(--warn)', (warn - left) / Math.max(1, warn - crit))
-}
-
-/** 카드 경고 배경의 정도(0~1). 0이면 칠하지 않는다. */
-export function heatOf(lowestLeft: number, warn: number, crit: number, paceWarn = false): number {
-  const top = Math.max(SMOOTH_START, warn + 1), c = Math.max(0, Math.min(warn, crit))
-  const h = lowestLeft >= top ? 0 : Math.min(1, (top - lowestLeft) / Math.max(1, top - c))
-  return Math.max(h, paceWarn ? 0.18 : 0)
 }
 
 /**

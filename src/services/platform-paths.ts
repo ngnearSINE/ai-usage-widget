@@ -12,6 +12,12 @@ export function appDataDir(env: NodeJS.ProcessEnv = process.env, platform = proc
   return env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config')
 }
 
+/** Codex CLI의 로그인·기록 폴더: `CODEX_HOME`, 없으면 ~/.codex */
+export const codexHome = (env: NodeJS.ProcessEnv = process.env) => env.CODEX_HOME || path.join(os.homedir(), '.codex')
+
+/** Windows에 늘 들어 있는 PowerShell 5.1. */
+export const powershellExe = () => process.env.SystemRoot ? path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe') : 'powershell.exe'
+
 export const exeName = (name: string, platform = process.platform) => platform === 'win32' ? `${name}.exe` : name
 
 /** 실행 파일을 찾을 폴더: PATH, 그다음 Linux 사용자 설치 위치(~/.local/bin, npm·bun·volta·nvm, /usr/local/bin 등). */
