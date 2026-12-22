@@ -424,7 +424,7 @@ function profilesPanel(s: AppState) {
   const addedRows = added.map(d => { const dir = escapeText(d); return `<div class="found-row"><span class="profile-folder-icon">${icon('folder')}</span><span class="svc-text"><b>${tr('직접 추가한 폴더')}</b><span class="path-line" title="${dir}"><bdi>${dir}</bdi></span></span><button class="text-btn danger" data-profile-remove="${dir}">${tr('빼기')}</button></div>` }).join('')
   return hint(tr('여러 계정을 쓰려고 다른 데이터 폴더(--user-data-dir)로 띄운 Claude·Cursor 앱도 찾아서 조회해요. 같은 계정은 카드 하나로 묶어요.'))
     + `<div class="found-list">${list.length ? list.map(row).join('') : hint(tr('아직 찾은 앱 프로필이 없어요.'))}${addedRows}</div>`
-    + toggle('profileScanProcesses', tr('실행 중인 앱에서 프로필 찾기'), tr('다른 데이터 폴더로 띄운 앱을 2분마다 살펴 기억해요. 앱을 꺼도 계속 조회해요.'), s.config.profileScanProcesses !== false)
+    + toggle('profileScanProcesses', tr('실행 중인 앱에서 프로필 찾기'), tr('다른 데이터 폴더로 띄운 앱을 15분마다 살펴 기억해요. 앱을 꺼도 계속 조회해요.'), s.config.profileScanProcesses !== false)
     + `<div class="svc-actions"><button class="secondary-button" data-profile-deep ${deepScanning ? 'disabled' : ''}>${deepScanning ? tr('찾는 중…') : tr('깊게 찾기')}</button></div>`
     + hint(tr('깊게 찾기는 사용자 폴더 전체를 훑어요. 몇 초에서 20초쯤 걸려요.'))
 }
