@@ -1,4 +1,4 @@
-import type { AccountUsage, QuotaInfo } from './types.js'
+import type { AccountUsage, QuotaInfo, WidgetConfig } from './types.js'
 import { msg, tr, trText } from './i18n.js'
 
 /** 대시보드 디자인과 그 디자인이 크기에 따라 바뀌는 규칙. 렌더러와 테스트가 함께 쓰는 순수 계산만 둔다. */
@@ -8,9 +8,9 @@ export const WINDOW_30D = 30 * 86400e3
 /** 한도의 실제 주기. 첫 번째 칸(key '5h')은 서비스에 따라 5시간·일간·월간이다. */
 export type WindowPeriod = '5h' | 'daily' | 'weekly' | 'monthly'
 export const PERIOD_LEN: Record<WindowPeriod, number> = { '5h': WINDOW_5H, daily: 86400e3, weekly: WINDOW_7D, monthly: WINDOW_30D }
-// 짧은 이름도 한 글자로 줄이지 않는다('주' 한 글자는 잘린 글자처럼 보인다).
+// 좁은 카드에서도 한 글자로 줄이지 않는다('주' 한 글자는 잘린 글자처럼 보인다).
 // 라벨은 msg(한국어 원문)로 두고 쓰는 순간 trText로 옮긴다.
-const PERIOD_LABEL: Record<WindowPeriod, [string, string]> = { '5h': [msg('5시간'), '5h'], daily: [msg('일간'), msg('일간')], weekly: [msg('주간'), msg('주간')], monthly: [msg('월간'), msg('월간')] }
+const PERIOD_LABEL: Record<WindowPeriod, string> = { '5h': msg('5시간'), daily: msg('일간'), weekly: msg('주간'), monthly: msg('월간') }
 /** 첫 번째 칸의 이름: 5시간, 또는 그 서비스의 주기(월간·일간). 지금 언어로. */
 export const firstWindowLabel = (kind?: 'monthly' | 'daily') => kind === 'monthly' ? tr('월간') : kind === 'daily' ? tr('일간') : tr('5시간')
 export type DesignId = 'rich' | 'numeral' | 'bars' | 'rings' | 'timeline' | 'battery'
@@ -28,7 +28,6 @@ export interface QuotaWindow {
   key: '5h' | 'weekly'
   period: WindowPeriod
   label: string
-  short: string
   left: number
   used: number
   resetMs: number | null
@@ -68,7 +67,7 @@ export function quotaWindow(q: QuotaInfo, key: '5h' | 'weekly', now = Date.now()
   const rate = elapsed === null ? 0 : used / (elapsed * len)
   const toEmptyMs = elapsed === null ? null : rate > 0 ? left / rate : Infinity
   return {
-    key, period, label: trText(PERIOD_LABEL[period][0]), short: trText(PERIOD_LABEL[period][1]),
+    key, period, label: trText(PERIOD_LABEL[period]),
     left, used, resetMs, elapsed,
     expectedLeft: elapsed === null ? null : Math.round((1 - elapsed) * 100),
     toEmptyMs, runsOut: used > 0 && toEmptyMs !== null && resetMs !== null && toEmptyMs < resetMs,
@@ -80,7 +79,7 @@ export function serviceModel(u: AccountUsage, now = Date.now()): ServiceModel {
   // 주간 전용 계정은 기본 한도가 곧 주간 한도다.
   const w5 = u.isWeeklyOnly ? undefined : quotaWindow(u.primaryQuota, '5h', now, u.primaryKind || '5h')
   const ww = u.isWeeklyOnly ? quotaWindow(u.primaryQuota, 'weekly', now) : u.weeklyQuota ? quotaWindow(u.weeklyQuota, 'weekly', now) : undefined
-  const scoped = (u.scopedQuotas || []).map(s => ({ ...quotaWindow(s.quota, 'weekly', now), label: s.label, short: s.label }))
+  const scoped = (u.scopedQuotas || []).map(s => ({ ...quotaWindow(s.quota, 'weekly', now), label: s.label }))
   return { id: u.id, name: u.name, provider: u.provider, brand: u.brandColor, available: ['ready', 'stale'].includes(u.status), w5, ww, scoped, bar: u.barColor }
 }
 
@@ -105,7 +104,16 @@ export function paceWarning(w: QuotaWindow) {
   return w.resetMs - w.toEmptyMs >= PERIOD_LEN[w.period] * .15 && w.left <= 50
 }
 
-/** pace=false면 '예상 시간'을 끈 것이라 속도(소진 예상)는 보지 않고 남은 양만 본다. */
+/** 주의·위험 기준(남은 %)의 기본값. 설정 기본값도 이것을 쓴다. */
+export const DEFAULT_WARN_PERCENT = 20, DEFAULT_CRIT_PERCENT = 10
+
+/** 설정의 주의·위험 기준. 주의는 1~60, 위험은 0~주의로 자른다. 카드·트레이·알림·명령 목록·설정 화면이 모두 이것을 읽는다. */
+export function thresholds(config: Pick<WidgetConfig, 'warnPercent' | 'critPercent'>): { warn: number; crit: number } {
+  const warn = Math.max(1, Math.min(60, config.warnPercent ?? DEFAULT_WARN_PERCENT))
+  return { warn, crit: Math.max(0, Math.min(warn, config.critPercent ?? DEFAULT_CRIT_PERCENT)) }
+}
+
+/** 카드의 주의·위험 판정. pace=false면 '예상 시간'을 끈 것이라 속도(소진 예상)는 보지 않고 남은 양만 본다. */
 export function severity(m: ServiceModel, warn: number, crit: number, pace = true): '' | 'warn' | 'crit' {
   if (!m.available || !windowsOf(m).length) return ''
   const low = lowestLeft(m)
@@ -120,9 +128,13 @@ export function unusedWeekly(m: ServiceModel) {
   return w && w.resetMs !== null && w.resetMs <= 86400e3 && w.left >= 40 ? w : null
 }
 
-/** 가장 급한 한도: 속도 주의가 있는 쪽 우선, 다음은 남은 양이 적은 쪽. */
-export function worstWindow(m: ServiceModel) {
-  return [...windowsOf(m)].sort((x, y) => paceWarning(x) !== paceWarning(y) ? (paceWarning(x) ? -1 : 1) : x.left - y.left)[0]
+/**
+ * 가장 급한 한도. 카드 머리의 표시(severity·cardStatus)와 같은 순서로 고른다:
+ * 다 씀 > 위험 기준 이하 > 주의 기준 이하 > 속도 주의(예상 시간을 켰을 때만) > 남은 양이 적은 쪽.
+ */
+export function worstWindow(m: ServiceModel, warn = DEFAULT_WARN_PERCENT, crit = DEFAULT_CRIT_PERCENT, pace = true) {
+  const rank = (w: QuotaWindow) => w.left <= 0 ? 4 : w.left <= crit ? 3 : w.left <= warn ? 2 : pace && paceWarning(w) ? 1 : 0
+  return [...windowsOf(m)].sort((x, y) => rank(y) - rank(x) || x.left - y.left)[0]
 }
 
 /* ---------- 크기 판정 ---------- */
@@ -215,9 +227,4 @@ export const fmtDuration = (ms: number | null) => {
   if (ms === null || !Number.isFinite(ms)) return '—'
   const m = Math.max(1, Math.round(ms / 60e3)), d = Math.floor(m / 1440), h = Math.floor(m % 1440 / 60), mm = m % 60
   return d ? tr('{d}일 {h}시간', { d, h }) : h ? tr('{h}시간 {m}분', { h, m: mm }) : tr('{m}분', { m: mm })
-}
-export const fmtDurationShort = (ms: number | null) => {
-  if (ms === null || !Number.isFinite(ms)) return '—'
-  const m = Math.max(1, Math.round(ms / 60e3)), d = Math.floor(m / 1440), h = Math.floor(m % 1440 / 60), mm = m % 60
-  return d ? tr('{d}일 {h}h', { d, h }) : h ? `${h}h ${mm}m` : `${mm}m`
 }

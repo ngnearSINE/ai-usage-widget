@@ -58,7 +58,7 @@ Differences from Windows:
 - **No taskbar dock or widget.** You use the window, and show or hide it from the tray icon menu (Ubuntu's built-in AppIndicator extension).
 - **No acrylic background**; you can only adjust opacity.
 - **Claude desktop app accounts** are read using the password stored in the GNOME keyring. You need to be logged in with the keyring unlocked, and `python3` is required (installed by default on Ubuntu Desktop).
-- **Start with Windows** works as "start when you log in" on Ubuntu (`~/.config/autostart`).
+- **Start when I sign in** uses the desktop's autostart folder on Ubuntu (`~/.config/autostart`).
 - Settings and history are stored in `~/.config/ai-usage-taskbar-widget/`.
 - Automatic updates replace the AppImage file with the new version, so keep it inside your home folder (for example `~/Applications`). How to add it to the app list is in the README's install section.
 
@@ -66,8 +66,9 @@ Differences from Windows:
 
 - A window appears near the middle of the screen, and an icon appears in the notification area (tray) at the right end of the taskbar.
 - The app finds the services you're signed in to on this PC and shows each one as a card. For the first few seconds, cards may show "Checking".
-- By default the app **starts automatically with Windows**. If you don't want that, turn off "Start with Windows" in the tray menu.
-- Instead of a close button there is `—` (**Hide to tray**). To quit completely, choose **Quit** from the tray icon menu.
+- It opens in the light theme. Choose the dark theme in Settings → Design or with Find a command (Ctrl+K).
+- By default the app **starts when you sign in**. If you don't want that, turn off "Start when I sign in" in the tray menu or Settings → General.
+- Instead of a close button there is `—` (**Hide to tray**). Closing the window with Alt+F4 hides it too. To quit completely, choose **Quit** from the tray icon menu.
 
 ## 4. Connecting services
 
@@ -108,7 +109,7 @@ With Claude, one email can belong to several **organizations** (Team, personal),
 
 - **Big number**: what's left of the main limit (weekly by default). Click `Weekly ▾` at the top right of a card to choose 5-hour, weekly, or whichever is tighter.
 - **Bar**: the filled length is what's left.
-- **White tick (pace)**: where you'd be now if you spread your usage evenly over the reset period. If the end of the bar is **right** of the tick, you have room to spare; if it's **left**, you're using it up fast.
+- **Tick (pace)**: where you'd be now if you spread your usage evenly over the reset period. If the end of the bar is **right** of the tick, you have room to spare; if it's **left**, you're using it up fast.
 - **Bar color by usage**: the color of the bar and the % number changes with what's left. In the gradient strip under Settings → Display, you set **color stops** like a PowerPoint gradient: where each one sits (remaining %) and its color (service color, orange, red or a custom color). Drag a stop to move it; click an empty spot on the strip to add one (up to 8; delete with the trash button). By default it's the service color down to 50%, orange at 20%, and red below 10%. **Smooth** (default) blends between stops; **Step** switches to a stop's color the moment the remaining amount reaches it. For the number, the "service color" slot means the normal text color (matching the dark or light theme). It applies the same way to every design (rings, battery and so on) and to the taskbar dock. Each service's normal color is set in the Services tab: service color, green or a custom color.
 - **% number color**: normally the regular text color; orange below the warning level and red below the danger level (the bar follows the color stops above).
 - **Status in the card header**: shown as a dot plus words. **n% left** (below the warning or danger level), **Fast pace** (at the current rate it may run out before the reset), **Used up** (any limit at 0%), **Delayed** (showing the last value). Cards that aren't connected show **Sign in again**, **No limit info**, **Disconnected** or **Checking**. Words always come with the color, so color alone never carries the meaning.
@@ -150,15 +151,16 @@ Change the design from the menu (☰) in the window or widget title bar, or in S
 ## 6. Working with the window
 
 - **Move**: drag the title bar.
-- **Resize**: drag an edge or corner. Card layout and the amount of detail adjust to the size automatically, and no scrollbars appear (if it's too small, cards are split into pages).
+- **Resize**: drag an edge or corner. Card layout and the amount of detail adjust to the size automatically, and no scrollbars appear (if it's too small, cards are split into pages: turn them with the mouse wheel, PageUp/PageDown or ‹ › in the title bar). **Hold Ctrl and drag a corner** to change the **scale** instead: the window grows or shrinks in proportion while text and cards zoom with it, and the value (80–150%) is saved to Settings when you let go.
 - **Really small**: with a single service you can shrink the window to about 170×64. When the window is narrow or short the title bar hides; **hover over the top edge of the window** to bring it back.
 - **Card order**: with only one card (including Focus mode), dragging the card moves the whole window, just like the title bar. With several cards, press and drag a card and the others move aside to show where it will go; let go and it lands there. You can also use **Move forward / Move back** in the right-click menu, or Settings → Services. You can't reorder while "Put services with less room first" is on. Turn on **Lock card positions** in a card's right-click menu or the title bar menu (☰) and dragging a card moves the whole window instead of reordering (off by default).
 - **Open the CLI or app directly**: **Ctrl+double-click** a card to run that service's CLI (claude, codex, grok, agy) in your default terminal; **Shift+double-click** opens its desktop app (Claude, ChatGPT/Codex, Grok and so on). "Open CLI" and "Open app" in the right-click menu do the same. If it can't be found on this PC the menu item is greyed out; in **Settings → Services**, expand that service and use "Choose…" to point at the executable or a shortcut ("Automatic" goes back to finding it automatically). In the same place, **CLI start folder** sets the folder the CLI opens in (your home folder by default; "Home folder" resets it).
 - **Right-click menu**: right-click a card for Refresh, the official usage page, the big-number basis, what to show (for that card only), reordering, hiding, and service settings.
+- **Choose cards with the keyboard**: move between cards with Tab, press **Enter** for focus mode, and the **menu key** (or Shift+F10) for that card's menu.
 - **Number keys 1–5**: resize the window (or widget) in one step, from very small (1) to very large (5).
 - **Ctrl+1–6**: change the design (1 Overview, 2 Numbers, 3 Bars, 4 Rings, 5 Timeline, 6 Battery).
-- **`** (the key left of 1): turns Always hide title bar on and off. **~** (Shift+`): turns Lock card positions on and off.
-- **Ctrl+K — Find a command**: a search box appears over the window. Type part of a service name, design or setting (in any order) and only matching commands remain; pick with ↑↓ and run with Enter. Each service has "Focus on", "Open CLI" and "Open app" (with its status and tightest limit shown), and recently used commands come first. Esc closes it.
+- **`` ` ``** (the key left of 1): turns Always hide title bar on and off. **~** (Shift+`` ` ``): turns Lock card positions on and off.
+- **Ctrl+K — Find a command**: a search box appears over the window. Type part of a service name, design or setting (in any order) and only matching commands remain; pick with ↑↓ and run with Enter. Each service has "Focus on", "Open CLI" and "Open app" (with its status and tightest limit shown), you can switch the theme (light, dark, system) here too, and recently used commands come first. Esc closes it.
 - **? — Show shortcuts**: this window's shortcuts, what the mouse does, and the shortcuts that work anywhere, on one screen.
 - **Title bar**: the current time is shown in the middle (preview builds add a label, as in `13:38 (Preview)`, and it hides if the window is too narrow and it would overlap the text on the left). On the left you'll see how many services are connected and how many need attention; hover over the refresh button for the last and next update times. The buttons on the right are pin, refresh, settings, menu and hide, in that order.
 - **Menu (☰) button**: to the right of the settings button in the title bar. Right-clicking anywhere on the title bar opens the same menu right there. It has the design switcher, **Always on top**, **Lock card positions**, **Always hide title bar**, **Group accounts and recommend**, **Hide emails**, Find a command, Settings, Usage stats, About & updates, **Language**, Hide to tray and Quit. It uses the same command list as Find a command (Ctrl+K).
@@ -181,6 +183,7 @@ Change the design from the menu (☰) in the window or widget title bar, or in S
 
 ![Docked to the taskbar](images/docked.png)
 
+- The dock's text color follows **how light or dark your taskbar is**, not the app theme.
 - **Dragging it while docked** moves it only left and right within the taskbar, and it remembers where you leave it.
 - **Drag it up more than 40 px** and it becomes a full-size window again.
 - Click the taskbar dock once to open the **widget** in front of everything. **Double-click** it to turn on Focus mode, showing just that card while staying docked; double-click again to turn it off (it never covers the clock, even when it gets wider). The widget is the same as the window: same design, card layout, title bar buttons and menu; drag cards to reorder them, and with a single card (including Focus mode) drag the card to move the widget. There are only two differences: the top-right button is **Close** (✕) instead of Hide to tray, and pressing **Esc** closes the widget. Drag its title bar to move it and its edges to resize it, and it remembers that position and size.
@@ -199,16 +202,16 @@ Open Settings with the settings button (slider icon) in the window or widget tit
 | Tab | What it does |
 |---|---|
 | **Design** | Six designs, theme (light, dark, system), **background** (acrylic on/off + opacity), bar color, accent color, service icons (brand color or single color), scale and card spacing, motion |
-| **Display** | **Multiple accounts** (group same-service accounts and recommend, **Hide emails**), **Language**, big-number basis, warning and danger levels (remaining %), **Bar color by usage** (switch next to the heading turns it on and off; step or smooth; color-stop gradient; background tint using the same stops), put services with less room first, **What to show table** (show as used, projected time and reset time per service; the top row sets all services at once. Turning off **Projected time** removes the pace tick, speed chip, "runs out in ○ (est.)" and pace warnings, leaving only what's left. Turning off **Reset time** removes the time until reset and the reset time), Always on top, Hide while a full-screen app is open, Show where the window is on tray double-click, Dock to taskbar |
-| **Services** | List of services (switches turn checking on and off). Click a service for its name, **Show in** (everywhere, window, widget only, hidden), **Normal color** (service color, green, custom), model-specific limits like Fable, order, and removing it from the list. Below: find and add sign-ins on this PC, **Add an account from a folder** (app profile, parent folder, CLI login folder), and add a card where you type the numbers yourself. The collapsed **App profile folders** shows the profiles found with per-profile switches, finding profiles from running apps, and deep search |
+| **Display** | Big-number basis, warning and danger levels (remaining %), **Bar color by usage** (switch next to the heading turns it on and off; step or smooth; color-stop gradient; background tint using the same stops), put services with less room first, **What to show table** (show as used, projected time and reset time per service; the top row sets all services at once. Turning off **Projected time** removes the pace tick, speed chip, "runs out in ○ (est.)" and pace warnings, leaving only what's left. Turning off **Reset time** removes the time until reset and the reset time), **Multiple accounts** (group same-service accounts and recommend, **Hide emails**), Always on top, Hide while a full-screen app is open, Show where the window is on tray double-click, Dock to taskbar |
+| **Services** | List of services (switches turn checking on and off). Click a service for its name, **Show in** (everywhere, window, widget only, hidden), **Normal color** (service color, green, custom), model-specific limits like Fable, order, and removing it from the list (**Undo** in the message that appears brings it back). Below: find and add sign-ins on this PC, **Add an account from a folder** (app profile, parent folder, CLI login folder), and add a card where you type the numbers yourself. The collapsed **App profile folders** shows the profiles found with per-profile switches, finding profiles from running apps, and deep search |
 | **Alerts** | Windows notifications on/off, what to notify about, turn off per service or limit, test notification, **quiet hours** |
-| **General** | Start with Windows, how often to check usage, number on the tray icon, Click-through lock, shortcuts, **Web page view**, open About & updates, user guide. **Advanced**: layout per monitor setup, taskbar dock fine-tuning, **settings backup and restore** |
+| **General** | **Language**, Start when I sign in, how often to check usage, number on the tray icon, Click-through lock, shortcuts, **Web page view**, open About & updates, user guide. **Advanced**: layout per monitor setup, taskbar dock fine-tuning, **settings backup and restore** |
 
 Less-used items appear when you click **Advanced** at the bottom of a tab.
 
 ### Language
 
-The interface is available in Korean and English. In **Settings → Display → Language**, choose **Use system language** (default), **한국어** (Korean) or **English**. "Use system language" shows Korean if your Windows display language is Korean, and English otherwise. You can also switch right away from **언어 / Language** in the title bar menu (☰, the same menu you get by right-clicking the title bar) and in the tray menu. Every window switches immediately, no restart needed. When the language is English, "User guide" opens this English PDF, and the release notes in About & updates are shown in English too.
+The interface is available in Korean and English. In **Settings → General → Language**, choose **Use system language** (default), **한국어** (Korean) or **English**. "Use system language" shows Korean if your Windows display language is Korean, and English otherwise. You can also switch right away from **언어 / Language** in the title bar menu (☰, the same menu you get by right-clicking the title bar) and in the tray menu. Every window switches immediately, no restart needed. When the language is English, "User guide" opens this English PDF, and the release notes in About & updates are shown in English too.
 
 ### Background (opacity and acrylic)
 
@@ -218,7 +221,7 @@ When **Background color** is "None" (default), it follows the theme (light or da
 
 ### Scale
 
-**Scale** (80–150%, default 100%) under **Settings → Design → Size and spacing** zooms the whole interface in or out. Not just the text: cards, icons and spacing all grow and shrink together, in the window, the widget, Settings and the About window.
+**Scale** (80–150%, default 100%) under **Settings → Design → Size and spacing** zooms the whole interface in or out. Not just the text: cards, icons and spacing all grow and shrink together, in the window, the widget, Settings and the About window. You can also change it by **holding Ctrl and dragging a corner** of the window or widget.
 
 - The window size changes by the same ratio, so the card layout stays the same. For example, going from 100% to 120% makes the window 1.2 times bigger too.
 - The slider changes only by how far you move it from where you first pressed. While you drag, the preview on the left grows or shrinks with the same layout, and the change is applied to the window when you let go. The line under the preview shows the actual window size at that scale.
@@ -237,7 +240,7 @@ Clicking the tray icon once shows the window and brings it to the front in windo
 - Usage stats
 - About & updates (version, automatic updates, release notes)
 - 언어 / Language
-- Start with Windows
+- Start when I sign in
 - Refresh now
 - Quit
 
@@ -264,7 +267,7 @@ Turn on **Settings → General → Web page view** to see your usage in a browse
 - **Open web page**: turns it on and off (off by default). When on, you'll see the address and an **Open in browser** button. On this PC, open `http://localhost:47100/`.
 - **Allow other devices**: lets phones and other PCs on the same network (Wi-Fi and so on) connect (off by default = this PC only). When on, this PC's network address (for example `http://192.168.0.10:47100/`) is shown as well. The first time you turn it on, Windows Firewall may ask for permission.
 - **Port**: 47100 by default. If another program is using it, Settings will tell you; change it to another number (1024–65535).
-- **Access password**: set one of 4 or more characters and the page asks for it before opening. Use **Change** or **Remove password** to change or remove it. Changing the password makes pages that are already open ask for it again. Set a password if you view it from other devices.
+- **Access password**: set one of 4 or more characters and the page asks for it before opening. Use **Change** or **Remove password** to change or remove it. Changing the password makes pages that are already open ask for it again. After several wrong tries, sign-in is paused for a while. Set a password if you view it from other devices.
 
 ## 10. Alerts and usage history
 

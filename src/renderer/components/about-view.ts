@@ -1,5 +1,9 @@
 import type { AppState, UpdateState } from '../../common/types.js'
-import { applyAppearance, escapeText, icon, hourLabel, updateHourSelect } from './dashboard.js'
+import { escapeText } from '../../common/html.js'
+import { applyAppearance } from './appearance.js'
+import { hourLabel, updateHourSelect } from './controls.js'
+import { icon } from './icons.js'
+import { bindWindowFrame, windowFrame } from './window-frame.js'
 import { updateMarkup } from '../dom-update.js'
 import { getLang, locale, tr, trText } from '../../common/i18n.js'
 import changelog from '../../../CHANGELOG.md?raw'
@@ -112,7 +116,7 @@ export function renderAbout(container: HTMLElement, s: AppState) {
   const supported = s.update && s.update.status !== 'unsupported'
   const list = showAll ? all : mine ? [mine] : []
   updateMarkup(container, `<div class="dashboard about-root">
-    <header class="s-titlebar"><span class="app-symbol" aria-hidden="true"><i></i><i></i><i></i></span><span class="app-title">${tr('AI 사용량 정보')}</span><div class="s-winbtns"><button data-win="close" class="close" title="${tr('닫기')}" aria-label="${tr('닫기')}"><svg viewBox="0 0 10 10"><path d="M0 0l10 10M10 0L0 10"/></svg></button></div></header>
+    ${windowFrame(tr('AI 사용량 정보'), ['close'])}
     <main class="about-body">
       <section class="about-hero"><span class="about-logo" aria-hidden="true"><i></i><i></i><i></i></span><div><h1>${tr('AI 사용량 위젯')}</h1><p><span class="ver-pill">v${escapeText(s.version || '')}</span>${s.preview ? `<span class="ver-sub">${tr('미리보기')}</span>` : ''}</p></div></section>
       <section class="about-card up-card">${updatePanel(s)}</section>
@@ -134,10 +138,10 @@ export function renderAbout(container: HTMLElement, s: AppState) {
   </div>`)
   if (bound) return
   bound = true
+  bindWindowFrame(container)
   container.addEventListener('click', e => {
     const t = (e.target as HTMLElement).closest<HTMLElement>('button'); if (!t || t.hasAttribute('disabled')) return
-    if (t.dataset.win) window.api.windowControl('close')
-    else if (t.hasAttribute('data-check')) {
+    if (t.hasAttribute('data-check')) {
       // 누르자마자 '확인 중'을 보여 주고, 결과가 오면 그 상태로 바꾼다
       checkingLocal = true; renderAbout(container, lastState)
       void window.api.checkUpdate().then(next => { checkingLocal = false; renderAbout(container, next) }).catch(() => { checkingLocal = false; renderAbout(container, lastState) })
@@ -153,5 +157,4 @@ export function renderAbout(container: HTMLElement, s: AppState) {
     if (t.matches('[data-auto]')) void window.api.updateConfig({ autoUpdate: t.checked })
     if (t.matches('[data-update-hour]')) void window.api.updateConfig({ updateHour: Number(t.value) })
   })
-  window.addEventListener('keydown', e => { if (e.key === 'Escape') window.api.windowControl('close') })
 }

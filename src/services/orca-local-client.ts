@@ -2,10 +2,11 @@ import net from 'node:net'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { formatCountdown } from '../common/time-utils.js'
-import type { AccountConfig, AccountUsage, ModelQuotaDetail } from '../common/types.js'
+import type { AccountConfig, AccountUsage } from '../common/types.js'
+import { codexQuotas } from './codex-limits.js'
 import { appDataDir } from './platform-paths.js'
 import { msg } from '../common/i18n.js'
+import { CODEX_CLI_BRAND } from './usage-quota.js'
 
 interface OrcaRuntimeMetadata {
   runtimeId?: string
@@ -26,13 +27,6 @@ interface OrcaRateLimitWindow {
 }
 
 interface OrcaAccountsListResult {
-  claude?: {
-    accounts?: Array<{
-      id: string
-      email: string
-    }>
-    activeAccountId?: string | null
-  }
   codex?: {
     accounts?: Array<any>
     systemDefault?: {
@@ -43,13 +37,6 @@ interface OrcaAccountsListResult {
     }
   }
   rateLimits?: {
-    claude?: {
-      provider: string
-      session?: OrcaRateLimitWindow | null
-      weekly?: OrcaRateLimitWindow | null
-      status: string
-      error?: string | null
-    }
     codex?: {
       provider: string
       session?: OrcaRateLimitWindow | null
@@ -179,152 +166,20 @@ export class OrcaLocalClient {
     const email = systemDefault?.email || undefined
     const plan = systemDefault?.workspaceLabel || 'Personal (Plus)'
 
-    const isPro = plan.toLowerCase().includes('pro') || codex.session == null || (typeof codex.session?.windowMinutes === 'number' && codex.session.windowMinutes >= 1440)
-    const isWeeklyOnly = isPro
-
-    // 1. 5시간 세션 쿼터
-    const sessionUsed = codex.session?.usedPercent ?? 0
-    const sessionLeft = Math.max(0, 100 - sessionUsed)
-    const sessionResetMs = codex.session?.resetsAt
-    const sessionResetDesc = codex.session?.resetDescription
-    const sessionCountdown = sessionResetMs
-      ? formatCountdown(new Date(sessionResetMs).toISOString())
-      : (sessionResetDesc || '--')
-
-    // 2. 주간 쿼터
-    const weeklyUsed = codex.weekly?.usedPercent ?? (isWeeklyOnly ? sessionUsed : 0)
-    const weeklyLeft = Math.max(0, 100 - weeklyUsed)
-    const weeklyResetMs = codex.weekly?.resetsAt || (isWeeklyOnly ? sessionResetMs : undefined)
-    const weeklyResetDesc = codex.weekly?.resetDescription || (isWeeklyOnly ? sessionResetDesc : undefined)
-    const weeklyCountdown = weeklyResetMs
-      ? formatCountdown(new Date(weeklyResetMs).toISOString())
-      : (weeklyResetDesc || '--')
-
-    const models: ModelQuotaDetail[] = []
-    if (isWeeklyOnly) {
-      models.push({
-        modelId: 'gpt-5.6-terra-weekly',
-        displayName: msg('Codex (1주일)'),
-        quota: {
-          remainingFraction: weeklyLeft / 100,
-          percentLeft: weeklyLeft,
-          percentUsed: weeklyUsed,
-          resetTime: weeklyResetMs ? new Date(weeklyResetMs).toISOString() : undefined,
-          resetCountdown: weeklyCountdown,
-          isExhausted: weeklyLeft <= 1
-        }
-      })
-    } else {
-      models.push(
-        {
-          modelId: 'gpt-5.6-terra',
-          displayName: msg('Codex (5시간)'),
-          quota: {
-            remainingFraction: sessionLeft / 100,
-            percentLeft: sessionLeft,
-            percentUsed: sessionUsed,
-            resetTime: sessionResetMs ? new Date(sessionResetMs).toISOString() : undefined,
-            resetCountdown: sessionCountdown,
-            isExhausted: sessionLeft <= 1
-          }
-        },
-        {
-          modelId: 'gpt-5.6-terra-weekly',
-          displayName: msg('Codex (1주일)'),
-          quota: {
-            remainingFraction: weeklyLeft / 100,
-            percentLeft: weeklyLeft,
-            percentUsed: weeklyUsed,
-            resetTime: weeklyResetMs ? new Date(weeklyResetMs).toISOString() : undefined,
-            resetCountdown: weeklyCountdown,
-            isExhausted: weeklyLeft <= 1
-          }
-        }
-      )
-    }
+    const window = (w: OrcaRateLimitWindow | null | undefined) => w && { usedPercent: w.usedPercent, minutes: w.windowMinutes, resetsAtMs: w.resetsAt }
+    const quotas = codexQuotas(window(codex.session), window(codex.weekly))
+    if (!quotas) return null
 
     return {
       id: account.id,
       name: account.name || 'Codex',
       provider: 'codex',
-      iconLetter: 'X',
-      brandColor: '#6366F1',
+      iconLetter: CODEX_CLI_BRAND.letter,
+      brandColor: CODEX_CLI_BRAND.color,
       email,
       tier: msg('{plan} (Orca 직결)', { plan }),
       status: 'ready',
-      isWeeklyOnly,
-      primaryQuota: {
-        remainingFraction: (isWeeklyOnly ? weeklyLeft : sessionLeft) / 100,
-        percentLeft: isWeeklyOnly ? weeklyLeft : sessionLeft,
-        percentUsed: isWeeklyOnly ? weeklyUsed : sessionUsed,
-        resetTime: (isWeeklyOnly ? weeklyResetMs : sessionResetMs) ? new Date(isWeeklyOnly ? weeklyResetMs! : sessionResetMs!).toISOString() : undefined,
-        resetCountdown: isWeeklyOnly ? weeklyCountdown : sessionCountdown,
-        isExhausted: (isWeeklyOnly ? weeklyLeft : sessionLeft) <= 1
-      },
-      weeklyQuota: {
-        remainingFraction: weeklyLeft / 100,
-        percentLeft: weeklyLeft,
-        percentUsed: weeklyUsed,
-        resetTime: weeklyResetMs ? new Date(weeklyResetMs).toISOString() : undefined,
-        resetCountdown: weeklyCountdown,
-        isExhausted: weeklyLeft <= 1
-      },
-      models,
-      updatedAt: new Date().toISOString()
-    }
-  }
-
-  /**
-   * Orca 세션으로부터 Claude 실시간 사용량을 추출합니다 (보조).
-   */
-  public static async fetchClaudeUsage(account: AccountConfig): Promise<AccountUsage | null> {
-    const data = await this.queryOrcaAccountsList()
-    if (!data || !data.rateLimits?.claude || data.rateLimits.claude.status !== 'ok') {
-      return null
-    }
-
-    const claude = data.rateLimits.claude
-    const email = data.claude?.accounts?.[0]?.email || undefined
-
-    const sessionUsed = claude.session?.usedPercent ?? 0
-    const sessionLeft = Math.max(0, 100 - sessionUsed)
-    const sessionResetMs = claude.session?.resetsAt
-    const sessionCountdown = sessionResetMs
-      ? formatCountdown(new Date(sessionResetMs).toISOString())
-      : (claude.session?.resetDescription || '--')
-
-    const weeklyUsed = claude.weekly?.usedPercent ?? 0
-    const weeklyLeft = Math.max(0, 100 - weeklyUsed)
-    const weeklyResetMs = claude.weekly?.resetsAt
-    const weeklyCountdown = weeklyResetMs
-      ? formatCountdown(new Date(weeklyResetMs).toISOString())
-      : (claude.weekly?.resetDescription || '--')
-
-    return {
-      id: account.id,
-      name: account.name || 'Claude Code',
-      provider: 'claude',
-      iconLetter: 'C',
-      brandColor: '#D97706',
-      email,
-      tier: msg('Pro (Orca 직결)'),
-      status: 'ready',
-      primaryQuota: {
-        remainingFraction: sessionLeft / 100,
-        percentLeft: sessionLeft,
-        percentUsed: sessionUsed,
-        resetTime: sessionResetMs ? new Date(sessionResetMs).toISOString() : undefined,
-        resetCountdown: sessionCountdown,
-        isExhausted: sessionLeft <= 1
-      },
-      weeklyQuota: {
-        remainingFraction: weeklyLeft / 100,
-        percentLeft: weeklyLeft,
-        percentUsed: weeklyUsed,
-        resetTime: weeklyResetMs ? new Date(weeklyResetMs).toISOString() : undefined,
-        resetCountdown: weeklyCountdown,
-        isExhausted: weeklyLeft <= 1
-      },
+      ...quotas,
       updatedAt: new Date().toISOString()
     }
   }

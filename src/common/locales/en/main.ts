@@ -21,10 +21,8 @@ export const EN_MAIN: Record<string, string> = {
   '서비스 설정…': 'Service settings…',
 
   // 단축키·트레이
-  '창·작업 표시줄 독 보이기/숨기기': 'Show/hide window or taskbar dock',
   '클릭 통과 잠금': 'Click-through lock',
   '클릭 통과 잠금 ({key})': 'Click-through lock ({key})',
-  '디자인 순환': 'Cycle design',
   '새 버전 {version} 설치하고 다시 시작': 'Install {version} and restart',
   '작업표시줄에서 창을 분리하지 못했습니다.': 'Couldn’t detach the window from the taskbar.',
   '직접 입력': 'Manual entry',
@@ -68,7 +66,11 @@ export const EN_MAIN: Record<string, string> = {
   // 알림
   '새 버전 {version}이 준비됐어요': 'Version {version} is ready',
   '창·위젯 제목줄의 ‘업데이트’를 누르면 설치하고 다시 시작해요.': 'Click ‘Update’ in the window or widget title bar to install and restart.',
-  '{hour}시에 설치돼요. 제목줄의 ‘업데이트’로 지금 설치할 수도 있어요.': 'It will install at {hour}:00. Click ‘Update’ in the title bar to install now.',
+  '자리를 비운 사이나 {hour}시에 설치돼요. 제목줄의 ‘업데이트’로 지금 설치할 수도 있어요.': 'It will install while you’re away or at {hour}:00. Click ‘Update’ in the title bar to install now.',
+  '컴퓨터를 켤 때 함께 시작': 'Start when I sign in',
+  '파일을 쓰지 못했어요. 다른 폴더를 골라 주세요.': 'Couldn’t write the file. Choose another folder.',
+  '설정을 불러왔어요. 다른 기기에서 접속하기는 이 PC에서 암호를 정한 뒤 다시 켜 주세요.': 'Settings imported. To allow access from other devices, set a password on this PC and turn it on again.',
+  '여러 번 틀려서 잠시 막혔어요. 조금 뒤에 다시 해 주세요.': 'Too many wrong attempts. Try again in a little while.',
   'Claude Code 5시간 한도 18% 남음': 'Claude Code 5-hour limit: 18% left',
   '리셋까지 2시간 41분 · 지금 속도면 1시간 5분 뒤 소진 예상 (테스트 알림)': 'Resets in 2h 41m · At this pace, runs out in 1h 5m (test notification)',
 

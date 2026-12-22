@@ -1,27 +1,36 @@
 import type { AccountConfig, AppState, WidgetConfig, HeatSide, FolderInspection, ProfileApp, ProfileInfo, ProfileSource } from '../../common/types.js'
-import { visibleUsages, DEFAULT_WINDOW_SIZE } from '../../common/widget-layout.js'
-import { chooseLayout, DESIGNS, firstWindowLabel, lowestLeft, serviceModel, severity, SOURCE_LABEL, type DesignId, type ValueSource } from '../../common/usage-model.js'
+import { DEFAULT_WINDOW_SIZE, SCALE_RANGE, scaleOf, visibleUsages } from '../../common/widget-layout.js'
+import { DESIGNS, firstWindowLabel, serviceModel, SOURCE_LABEL, thresholds, type ValueSource } from '../../common/usage-model.js'
 import { previewSpread, previewUsages } from '../../common/preview-data.js'
-import { downsample, previewHistory } from '../../common/history.js'
-import type { HistoryPoint } from '../../common/types.js'
+import { previewHistory } from '../../common/history.js'
+import { appearanceOf } from '../../common/surface.js'
+import { clockText } from '../../common/time-utils.js'
+import { SHORTCUT_DEFAULTS, SHORTCUT_KEYS, SHORTCUT_NAMES, type ShortcutKey } from '../../common/shortcuts.js'
 import { renderAiIcon } from './ai-icons.js'
-import { renderCard, viewContext } from './usage-views.js'
-import { applyAppearance, escapeText, icon, updateHourSelect, heatPlacement } from './dashboard.js'
+import { viewContext } from './usage-views.js'
+import { arrangeUsages, designOf, renderGrid, warnCount } from './card-grid.js'
+import { bindWindowFrame, windowFrame } from './window-frame.js'
+import { confirmDialog } from './confirm.js'
+import { SETTINGS_TABS as TABS, type SettingsTab as Tab } from '../settings-tabs.js'
+import { applyAppearance, heatPlacement } from './appearance.js'
+import { setSlider, sliderAt, updateHourSelect } from './controls.js'
+import { icon } from './icons.js'
+import { escapeText } from '../../common/html.js'
+import { createToast } from './toast.js'
+import { cardStatus } from '../../common/status.js'
+import { staleNotice } from '../../common/stale-notice.js'
 import { updateMarkup } from '../dom-update.js'
-import { clusterByGroup } from '../../common/account-groups.js'
-import { DEFAULT_BAR_STOPS, normalizeStops, stopColor, type BarStop } from '../../common/bar-color.js'
+import { DEFAULT_ACCENT, DEFAULT_BAR_STOPS, hexColor, normalizeStops, stopColor, type BarStop } from '../../common/bar-color.js'
 import { DISPLAY_KEYS, displayOf, displaySummary, setDisplay, setDisplayAll, type DisplayKey } from '../../common/display-options.js'
-import { LANG_NAMES, LANGUAGE_LABEL, locale, msg, tr, trText } from '../../common/i18n.js'
+import { LANG_NAMES, LANGUAGE_LABEL, msg, tr, trText } from '../../common/i18n.js'
 
 /**
  * 설정 창: 왼쪽 세로 메뉴, 가운데 조절 항목, 오른쪽 미리보기(실제 위젯과 같은 렌더러·배치).
  * 미리보기는 모양이 바뀌는 디자인·표시에서만 보이고 접을 수 있다(좁은 창에서는 자동으로 접힌다).
  * 슬라이더는 끄는 동안 미리보기에만, 놓으면 저장해 위젯에도 반영. 드물게 쓰는 항목은 분류마다 '고급' 접기에 둔다.
  */
-type Tab = 'design' | 'display' | 'services' | 'alerts' | 'general'
-const TABS: Array<[Tab, string]> = [['design', msg('디자인')], ['display', msg('표시')], ['services', msg('서비스')], ['alerts', msg('알림')], ['general', msg('일반')]]
 // 메뉴 아이콘과 한 줄 설명(msg — 그릴 때 trText)
-const TAB_META: Record<Tab, [string, string]> = { design: ['brush', msg('모양·테마·배경')], display: ['eye', msg('숫자·기준·계정 묶음')], services: ['app', msg('계정·폴더·추가')], alerts: ['bell', msg('언제 알릴지')], general: ['sliders', msg('시작·단축키·웹')] }
+const TAB_META: Record<Tab, [string, string]> = { design: ['brush', msg('모양·테마·배경')], display: ['eye', msg('숫자·기준·계정 묶음')], services: ['app', msg('계정·폴더·추가')], alerts: ['bell', msg('언제 알릴지')], general: ['sliders', msg('언어·시작·단축키·웹')] }
 /** 미리보기가 쓸모 있는 분류(모양이 바뀌는 곳) */
 const PREVIEW_TABS: Tab[] = ['design', 'display']
 const previewHidden = () => { try { return localStorage.getItem('settings.preview') === 'off' } catch { return false } }
@@ -41,8 +50,8 @@ let sample: 'auto' | 'real' | 'sample' = 'auto'
 let state: AppState
 let draft: WidgetConfig | null = null // 슬라이더를 끄는 동안의 임시 설정
 let root: HTMLElement
+const toast = createToast(() => root), notify = toast.notify
 let previewFrame = 0
-let toastTimer: ReturnType<typeof setTimeout>
 let pendingState: AppState | null = null // 입력 중에 온 상태(입력을 마치면 그린다)
 let expanded = '' // 서비스 탭에서 펼친 계정
 let gsel = 1 // 막대 색 그라데이션에서 고른 색 점(위치 순 번호)
@@ -63,14 +72,12 @@ const HOME_SERVICES: Record<HomeProvider, { title: string; env: string; login: s
   xai: { title: 'Grok', env: 'GROK_HOME', login: 'grok login', example: msg('{name} 두 번째', { name: 'Grok' }) },
   claude: { title: 'Claude', env: 'CLAUDE_CONFIG_DIR', login: 'claude', example: msg('{name} 회사', { name: 'Claude' }) },
 }
-const customDraft = { name: '', p5: '100', pw: '100', color: '#8cbbff' }
+const customDraft = { name: '', p5: '100', pw: '100', color: DEFAULT_ACCENT }
 
-const number = (n: number | undefined, min: number, max: number, fallback: number) => Number.isFinite(n) ? Math.min(max, Math.max(min, n!)) : fallback
-const hex = (v?: string) => /^#[\da-f]{6}$/i.test(v || '') ? v! : '#8cbbff'
 /** 배경 색 고르기: '고르지 않음'(테마 바탕), 어두운 색 4·밝은 색 2, 직접 고르기. 체크 표시는 바탕 밝기에 맞춰 흰색·검정. */
 const BG_COLORS = ['#1b1d27', '#16233a', '#1f2b24', '#2b1f2e', '#f3eee4', '#e9f0f8']
 function bgSwatches(c: WidgetConfig) {
-  const now = /^#[\da-f]{6}$/i.test(c.backgroundColor || '') ? c.backgroundColor!.toLowerCase() : ''
+  const now = hexColor(c.backgroundColor, '').toLowerCase()
   const ink = (col: string) => { const n = parseInt(col.slice(1), 16); return (n >> 16) * .299 + (n >> 8 & 255) * .587 + (n & 255) * .114 > 150 ? '#1d1e24' : '#fff' }
   return `<div class="color-swatches"><button class="swatch-auto" data-config="backgroundColor" data-value="" aria-pressed="${!now}">${!now ? icon('check') : ''}${tr('고르지 않음')}</button>${BG_COLORS.map(col => `<button style="--swatch:${col};color:${ink(col)}" data-config="backgroundColor" data-value="${col}" aria-label="${tr('배경 색 {color}', { color: col })}" aria-pressed="${now === col}">${now === col ? icon('check') : ''}</button>`).join('')}<label class="custom-color" title="${tr('직접 고르기')}"><input type="color" value="${now || '#1b1d27'}" aria-label="${tr('배경 색 직접 고르기')}" data-bg-color></label></div>`
 }
@@ -78,11 +85,7 @@ const config = () => draft || state.config
 
 export function initSettings(container: HTMLElement, initial: AppState, initialTab?: string) {
   root = container
-  root.addEventListener('click', e => {
-    const b = (e.target as HTMLElement).closest<HTMLElement>('[data-win]')
-    if (b) window.api.windowControl(b.dataset.win as 'minimize' | 'maximize' | 'close')
-  })
-  root.addEventListener('dblclick', e => { if ((e.target as HTMLElement).closest('.s-titlebar') && !(e.target as HTMLElement).closest('button')) window.api.windowControl('maximize') })
+  bindWindowFrame(root)
   // 글자 입력 칸에서 벗어나면 그동안 미뤄 둔 상태를 그린다.
   root.addEventListener('focusout', () => setTimeout(() => { if (pendingState && !typing()) renderSettings(pendingState, true) }, 0))
   // 키보드로 탭 이동(←/→)
@@ -104,7 +107,7 @@ export function initSettings(container: HTMLElement, initial: AppState, initialT
 /** 이름·주소·단축키를 입력하는 중인지. 그동안 새 상태로 다시 그리면 입력이 지워진다. */
 function typing() {
   const a = document.activeElement as HTMLElement | null
-  return !!a && root.contains(a) && (a.matches('input[type=text],input[type=url],input[type=number],input[type=color],input[type=time],.sc-input'))
+  return !!a && root.contains(a) && (a.matches('input[type=text],input[type=password],input[type=url],input[type=number],input[type=color],input[type=time],select,.sc-input'))
 }
 
 export function renderSettings(next: AppState, force = false) {
@@ -118,30 +121,26 @@ export function renderSettings(next: AppState, force = false) {
     if (url.searchParams.get('tab') !== tab) { url.searchParams.set('tab', tab); history.replaceState(history.state, '', url) }
   } catch {}
   applyAppearance(config())
-  const body0 = root.querySelector('.s-body')
-  const scroll = body0?.getAttribute('data-for') === tab ? body0.scrollTop : 0
+  // 틀과 내용을 한 번에 맞춘다. 같은 분류 안에서는 요소가 그대로 남아 포커스·스크롤·입력이 이어지고, 분류가 바뀌면(data-for) 통째로 바뀐다.
+  const html = tab === 'design' ? designTab(config()) : tab === 'display' ? displayTab(config()) : tab === 'alerts' ? alertsTab(state) : tab === 'general' ? generalTab(state) : servicesTab(state)
   updateMarkup(root, `<div class="dashboard settings-root">
-    <header class="s-titlebar"><span class="app-symbol" aria-hidden="true"><i></i><i></i><i></i></span><span class="app-title">${tr('AI 사용량 설정')}</span><span class="s-saved">${icon('check')} ${tr('바꾸면 바로 저장돼요')}</span><div class="s-winbtns"><button data-win="minimize" title="${tr('최소화')}" aria-label="${tr('최소화')}"><svg viewBox="0 0 10 10"><path d="M0 5h10"/></svg></button><button data-win="maximize" title="${tr('최대화')}" aria-label="${tr('최대화')}"><svg viewBox="0 0 10 10"><rect x=".5" y=".5" width="9" height="9"/></svg></button><button data-win="close" class="close" title="${tr('닫기')}" aria-label="${tr('닫기')}"><svg viewBox="0 0 10 10"><path d="M0 0l10 10M10 0L0 10"/></svg></button></div></header>
+    ${windowFrame(tr('AI 사용량 설정'), undefined, `<span class="s-saved ${savedShown ? 'on' : ''}" role="status">${savedShown ? `${icon('check')} ${tr('저장했어요')}` : ''}</span>`)}
     <div class="s-main ${PREVIEW_TABS.includes(tab) && !previewHidden() ? 'with-preview' : ''}">
       <nav class="s-nav" role="tablist" aria-orientation="vertical" aria-label="${tr('설정 분류')}">${TABS.map(([k, label]) => `<button role="tab" data-tab="${k}" aria-selected="${tab === k}" tabindex="${tab === k ? 0 : -1}" title="${trText(label)}">${icon(TAB_META[k][0])}<span><b>${trText(label)}</b><small>${trText(TAB_META[k][1])}</small></span></button>`).join('')}</nav>
       <aside class="s-panel">
         <div class="s-panel-head"><h1>${trText(TABS.find(t => t[0] === tab)![1])}</h1>${PREVIEW_TABS.includes(tab) ? `<button class="ghost-button s-pv-toggle" data-preview-toggle aria-pressed="${!previewHidden()}">${icon(previewHidden() ? 'eye' : 'hidden')}${previewHidden() ? tr('미리보기 보기') : tr('미리보기 숨기기')}</button>` : ''}</div>
-        <div class="s-body" data-body data-for="${tab}" role="tabpanel"></div>
+        <div class="s-body" data-body data-for="${tab}" role="tabpanel"><div class="s-tab-${tab}">${html}</div></div>
       </aside>
       <section class="s-preview" aria-label="${tr('미리보기')}">
         <div class="s-preview-bar"><div class="segmented s-sizes" role="group" aria-label="${tr('미리보기 크기')}">${SIZES.map(([k, label]) => `<button data-size="${k}" aria-pressed="${size === k}">${trText(label)}</button>`).join('')}</div>
           <div class="segmented s-sample" role="group" aria-label="${tr('미리보기 데이터')}"><button data-sample="real" aria-pressed="${usePreviewSample() ? 'false' : 'true'}" title="${tr('지금 내 사용량으로 보기')}">${tr('실제')}</button><button data-sample="sample" aria-pressed="${usePreviewSample()}" title="${tr('예시 데이터로 보기')}">${tr('예시')}</button></div></div>
-        <div class="s-stage" data-stage><div class="s-stage-inner" data-stage-inner></div></div>
-        <p class="s-caption" data-caption></p>
+        <div class="s-stage" data-stage><div class="s-stage-inner" data-stage-inner data-keep inert></div></div>
+        <p class="s-caption" data-caption data-keep></p>
       </section>
     </div>
-    <div class="toast" role="status" aria-live="polite"></div>
+    ${toast.html()}
   </div>`)
-  const body = root.querySelector<HTMLElement>('[data-body]')!
-  const html = tab === 'design' ? designTab(config()) : tab === 'display' ? displayTab(config()) : tab === 'alerts' ? alertsTab(state) : tab === 'general' ? generalTab(state) : servicesTab(state)
-  updateMarkup(body, `<div class="s-tab-${tab}">${html}</div>`)
   if (tab === 'services' && detected === null && !detecting) void detectApps()
-  body.scrollTop = scroll
   bindEvents()
   renderPreview()
 }
@@ -159,7 +158,7 @@ function usePreviewSample() {
  */
 function previewSize(): [number, number] {
   if (size !== 'current') { const s = SIZES.find(x => x[0] === size)!; return [s[2], s[3]] }
-  const b = state.config.windowBounds, z = number(state.config.fontScale, 80, 150, 100) / 100
+  const b = state.config.windowBounds, z = scaleOf(state.config)
   return [Math.round((b?.width || DEFAULT_WINDOW_SIZE.width) / z), Math.round((b?.height || DEFAULT_WINDOW_SIZE.height) / z)]
 }
 function renderPreview() {
@@ -168,31 +167,20 @@ function renderPreview() {
   const cfg = config(), [W, H] = previewSize()
   // 스케일을 바꿔도 창이 같은 비율로 커지므로 배치(W×H CSS 픽셀)는 그대로이고 크기만 바뀐다.
   // 설정 창은 아직 저장된 스케일(saved)로 그려지므로, 끄는 동안의 스케일(zoom)과의 비율만큼 키우거나 줄여 보여 준다.
-  const zoom = number(cfg.fontScale, 80, 150, 100) / 100, saved = number(state.config.fontScale, 80, 150, 100) / 100, rel = zoom / saved
+  const zoom = scaleOf(cfg), saved = scaleOf(state.config), rel = zoom / saved
   const usages = usePreviewSample() ? previewUsages(Date.now(), previewSpread()) : state.usages
   const accounts = usePreviewSample() ? usages.map(u => ({ id: u.id, name: u.name, provider: u.provider, enabled: true })) : state.accounts
-  let list = visibleUsages(usages, accounts, cfg)
-  if (cfg.sortLowFirst) list = [...list].sort((a, b) => lowestLeft(serviceModel(a)) - lowestLeft(serviceModel(b)))
-  if (cfg.groupAccounts !== false) list = clusterByGroup(list)
-  const design = (DESIGNS.some(d => d[0] === cfg.design) ? cfg.design : 'rich') as DesignId
-  const gap = number(cfg.cardGap, 4, 16, 6), x = viewContext(cfg, usePreviewSample() ? sampleHistory() : state.history, list)
+  const visible = visibleUsages(usages, accounts, cfg), list = arrangeUsages(visible, cfg)
+  const x = viewContext(cfg, usePreviewSample() ? sampleHistory() : state.history, visible)
   // 위젯과 같은 계산: 제목줄 36px, 카드 영역 안쪽 여백 6px.
-  const gw = W - 12, gh = H - 36 - 12
-  let grid = '', note = ''
-  if (!list.length) grid = `<div class="service-grid empty"><div class="empty-state"><h2>${tr('표시할 서비스가 없어요')}</h2></div></div>`
-  else {
-    const L = chooseLayout(gw, gh, list.length, design, gap), shown = list.slice(0, L.per), spare = L.rows * L.cols - shown.length
-    grid = `<div class="service-grid" style="grid-template-columns:repeat(${L.cols},minmax(0,1fr));grid-template-rows:repeat(${L.rows},minmax(0,1fr))">${shown.map((u, i) => {
-      const last = spare && i === shown.length - 1, w = last ? L.cw * (spare + 1) + gap * spare : L.cw
-      return renderCard(u, design, x, { w, h: L.ch }, last ? `grid-column:span ${spare + 1};` : '')
-    }).join('')}</div>`
-    if (L.per < list.length) note = tr('{total}개 중 {per}개씩 페이지로 표시', { total: list.length, per: L.per })
-  }
-  const warnN = list.filter(u => severity(serviceModel(u), x.warn, x.crit, x.per ? x.per(u.id).showPace : x.showPace)).length
+  const g = list.length ? renderGrid(list, cfg, x, W - 12, H - 36 - 12) : null
+  const grid = g?.html ?? `<div class="service-grid empty"><div class="empty-state"><h2>${tr('표시할 서비스가 없어요')}</h2></div></div>`
+  const note = g && g.pages > 1 ? tr('{total}개 중 {per}개씩 페이지로 표시', { total: list.length, per: g.per }) : ''
+  const warnN = warnCount(list, x)
   // 실제 크기 비율(rel)로 보이되, 스테이지보다 크면 맞춰 줄인다.
   const k = Math.min(rel, (stage.clientWidth - 32) / W, (stage.clientHeight - 32) / H)
   updateMarkup(inner, `<div class="pv-win" style="width:${W}px;height:${H}px;transform:scale(${k.toFixed(3)})">
-    <div class="dashboard-header"><div class="window-handle"><span class="app-symbol" aria-hidden="true"><i></i><i></i><i></i></span><span class="app-title">${tr('AI 사용량')}</span><span class="header-status"><b>${tr('{n}개 연결', { n: list.length })}</b>${warnN ? ` · <span class="w">${tr('{n}개 주의', { n: warnN })}</span>` : ''}</span></div>${W >= 520 ? `<span class="header-clock num" aria-hidden="true">${previewClock()}</span>` : ''}<span class="tool pin on" aria-hidden="true">${icon('pinFill')}</span><span class="tool" aria-hidden="true">${icon('refresh')}</span><span class="tool" aria-hidden="true">${icon('sliders')}</span><span class="tool" aria-hidden="true" title="${trText(DESIGNS.find(d => d[0] === design)![1])}">${icon('menu')}</span></div>
+    <div class="dashboard-header"><div class="window-handle"><span class="app-symbol" aria-hidden="true"><i></i><i></i><i></i></span><span class="app-title">${tr('AI 사용량')}</span><span class="header-status"><b>${tr('{n}개 연결', { n: list.length })}</b>${warnN ? ` · <span class="w">${tr('{n}개 주의', { n: warnN })}</span>` : ''}</span></div>${W >= 520 ? `<span class="header-clock num" aria-hidden="true">${clockText(Date.now())}</span>` : ''}<span class="tool pin on" aria-hidden="true">${icon('pinFill')}</span><span class="tool" aria-hidden="true">${icon('refresh')}</span><span class="tool" aria-hidden="true">${icon('sliders')}</span><span class="tool" aria-hidden="true" title="${trText(DESIGNS.find(d => d[0] === designOf(cfg))![1])}">${icon('menu')}</span></div>
     <div class="dashboard-content">${grid}</div></div>`)
   inner.style.width = `${Math.round(W * k)}px`; inner.style.height = `${Math.round(H * k)}px`
   const cap = root.querySelector<HTMLElement>('[data-caption]')
@@ -209,16 +197,16 @@ function renderPreview() {
 }
 
 /* ---------- 공통 조각 ---------- */
-const presets = [['silk', msg('실크'), msg('부드럽고 차분하게')], ['aurora', msg('오로라'), msg('은은하게 흐르는 빛')], ['neon', msg('네온'), msg('선명한 빛의 대비')], ['segments', msg('세그먼트'), msg('정교한 리듬감')], ['mono', msg('모노'), msg('덜어낸 아름다움')], ['spectrum', msg('스펙트럼'), msg('다채로운 에너지')]]
+const presets = [['silk', msg('실크'), msg('부드럽고 차분하게')], ['aurora', msg('오로라'), msg('은은하게 흐르는 빛')], ['neon', msg('네온'), msg('선명한 빛의 대비')], ['segments', msg('세그먼트'), msg('칸으로 나눔')], ['mono', msg('모노'), msg('무늬 없음')], ['spectrum', msg('스펙트럼'), msg('여러 색 그라데이션')]]
 const segment = (key: string, current: string, options: string[][], label: string) => `<div class="segmented" role="group" aria-label="${label}">${options.map(([value, text]) => `<button data-config="${key}" data-value="${value}" aria-pressed="${current === value}">${text}</button>`).join('')}</div>`
 const toggle = (key: keyof WidgetConfig, label: string, description: string, value: boolean) => `<label class="setting-row"><span><b>${label}</b>${description ? `<small>${description}</small>` : ''}</span><input class="switch" type="checkbox" data-toggle="${key}" ${value ? 'checked' : ''}><span class="switch-track" aria-hidden="true"></span></label>`
-const slider = (key: string, label: string, min: number, max: number, value: number, unit: string) => `<label class="slider-setting"><span>${label}<output>${value}${unit}</output></span><input type="range" data-range="${key}" data-unit="${unit}" min="${min}" max="${max}" value="${value}" aria-label="${label}"></label>`
+const slider = (key: string, label: string, min: number, max: number, value: number, unit: string) => `<label class="slider-setting"><span>${label}<output>${value}${unit}</output></span><input type="range" data-range="${key}" data-unit="${unit}" min="${min}" max="${max}" value="${value}" style="--at:${sliderAt(value, min, max)}" aria-label="${label}"></label>`
 const section = (label: string, inner: string, hint = '') => `<section class="editor-section"><div class="section-label">${label}${hint ? `<span>${hint}</span>` : ''}</div>${inner}</section>`
 const hint = (text: string, cls = '') => `<p class="setting-hint ${cls}">${text}</p>`
 /** 서비스마다 다른 값을 고르는 단추 묶음(설정 키 대신 data 속성 이름과 계정 ID를 쓴다). */
 const segmentRaw = (current: string, options: string[][], attr: string, id: string, label: string) => `<div class="segmented" role="group" aria-label="${label}">${options.map(([value, text]) => `<button ${attr}="${value}" data-id="${id}" aria-pressed="${current === value}">${text}</button>`).join('')}</div>`
 const barChoice = (a: AccountConfig) => !a.barColor ? 'brand' : a.barColor === 'green' ? 'green' : 'custom'
-const barSwatch = (a: AccountConfig, brand?: string) => /^#[\da-f]{6}$/i.test(a.barColor || '') ? a.barColor! : hex(brand)
+const barSwatch = (a: AccountConfig, brand?: string) => hexColor(a.barColor, hexColor(brand))
 /** 경고 배경 처음 값. 켜기·끄기는 따로 두고 모양만 되돌린다. */
 const HEAT_DEFAULTS = { warnTintStrength: 30, warnTintSpread: 30, warnTintOrigin: 'edge', warnTintSide: 'top-left' } as const
 const isHeatDefault = (c: WidgetConfig) => (c.warnTintStrength ?? 30) === 30 && (c.warnTintSpread ?? 30) === 30 && heatPlacement(c).origin === 'edge' && heatPlacement(c).side === 'top-left'
@@ -235,11 +223,6 @@ function heatSidePicker(current: HeatSide) {
     : '<span class="mid" aria-hidden="true"></span>').join('')}</div><small>${tr('{side}에서 안쪽으로 진해져요', { side: name })}</small></div>`
 }
 
-/** 미리보기 제목줄 가운데 시각: 위젯과 같은 현재 시각 */
-function previewClock() {
-  return new Date().toLocaleTimeString(locale(), { hour: '2-digit', minute: '2-digit', hour12: false })
-}
-
 /* ---------- 사용량에 따른 막대 색: PPT 그라데이션처럼 색 점(위치·색)을 고른다 ---------- */
 const STOP_NAMES: Record<string, string> = { brand: msg('서비스 색'), warn: msg('주황'), danger: msg('빨강') }
 const stopName = (color: string) => STOP_NAMES[color] ? trText(STOP_NAMES[color]) : color
@@ -253,14 +236,14 @@ const stopsGradient = (stops: BarStop[], step = false) => `linear-gradient(90deg
 const isStep = (c: WidgetConfig) => c.colorMode === 'step'
 function gradientEditor(c: WidgetConfig) {
   const stops = normalizeStops(c.barStops), sel = Math.min(gsel, stops.length - 1), cur = stops[sel]
-  const custom = /^#[\da-f]{6}$/i.test(cur.color) ? cur.color : ''
+  const custom = hexColor(cur.color, '')
   const handles = stops.map((s, i) => `<button class="g-stop" data-gs="${i}" aria-pressed="${i === sel}" style="left:${100 - s.at}%;--c:${stopColor(s.color, 'var(--accent)')}" title="${tr('남은 {n}% · {color}', { n: s.at, color: stopName(s.color) })}" aria-label="${tr('색 점 {i}: 남은 {n}%, {color}', { i: i + 1, n: s.at, color: stopName(s.color) })}"></button>`).join('')
   const chips = (['brand', 'warn', 'danger'] as const).map(k => `<button class="g-chip" data-gs-color="${k}" aria-pressed="${cur.color === k}" style="--c:${stopColor(k, 'var(--accent)')}"><i></i>${stopName(k)}</button>`).join('')
   return `<div class="g-editor" data-gedit>
     <div class="g-track" data-gtrack title="${tr('띠를 누르면 그 자리에 색 점을 더해요')}"><div class="g-bar" style="background:${stopsGradient(stops, isStep(c))}"></div>${handles}</div>
     <div class="g-scale"><span>${tr('남은 {n}%', { n: 100 })}</span><span>50%</span><span>0%</span></div>
     <div class="g-sel"><label class="g-at"><span>${tr('위치(남은 양)')}</span><input type="number" min="0" max="100" step="1" value="${cur.at}" data-gs-at aria-label="${tr('고른 색 점의 위치(남은 양 %)')}"><b>%</b></label>
-      <div class="g-colors" role="group" aria-label="${tr('고른 색 점의 색')}">${chips}<label class="g-chip g-custom ${custom ? 'on' : ''}" title="${tr('직접 고르기')}"><input type="color" value="${custom || '#8cbbff'}" data-gs-custom aria-label="${tr('색 직접 고르기')}"><i style="--c:${custom || 'conic-gradient(#f66,#fd6,#6d8,#6af,#c7f,#f66)'}"></i>${tr('직접')}</label></div>
+      <div class="g-colors" role="group" aria-label="${tr('고른 색 점의 색')}">${chips}<label class="g-chip g-custom ${custom ? 'on' : ''}" title="${tr('직접 고르기')}"><input type="color" value="${custom || DEFAULT_ACCENT}" data-gs-custom aria-label="${tr('색 직접 고르기')}"><i style="--c:${custom || 'conic-gradient(#f66,#fd6,#6d8,#6af,#c7f,#f66)'}"></i>${tr('직접')}</label></div>
       <button class="icon-btn" data-gs-del ${stops.length <= 2 ? 'disabled' : ''} title="${tr('이 색 점 지우기')}" aria-label="${tr('이 색 점 지우기')}">${icon('trash')}</button></div>
     <div class="heat-reset-row"><button class="ghost-button" data-gs-reset ${sameStops(stops, DEFAULT_BAR_STOPS) ? 'disabled' : ''} title="${tr('50%까지 서비스 색 · 20% 주황 · 10% 아래 빨강')}">${icon('refresh')}${tr('기본값으로')}</button></div>
   </div>${hint(tr('점을 끌어 옮기고, 빈 곳을 누르면 점이 늘어요(최대 8개). 막대와 % 숫자에 함께 쓰여요. 숫자의 서비스 색은 평소 글씨색이에요.'))}`
@@ -269,30 +252,28 @@ const advanced = (id: string, inner: string, label = tr('고급')) => `<details 
 
 /* ---------- 탭 내용 ---------- */
 function designTab(c: WidgetConfig) {
-  return section(tr('디자인'), `<div class="design-grid">${DESIGNS.map(([id, name, desc]) => `<button class="design-choice" data-config="design" data-value="${id}" aria-pressed="${(c.design || 'rich') === id}"><b>${trText(name)}</b><small>${trText(desc)}</small></button>`).join('')}</div>`, tr('창·위젯 제목줄의 메뉴(☰)로도 바꿔요'))
-    + section(tr('테마'), segment('appearance', c.appearance || 'dark', [['light', tr('라이트')], ['dark', tr('다크')], ['system', tr('시스템')]], tr('테마')) + hint(tr('시스템은 Windows의 밝은·어두운 모드를 따라가요.')))
+  return section(tr('카드 디자인'), `<div class="design-grid">${DESIGNS.map(([id, name, desc]) => `<button class="design-choice" data-config="design" data-value="${id}" aria-pressed="${(c.design || 'rich') === id}"><b>${trText(name)}</b><small>${trText(desc)}</small></button>`).join('')}</div>`, tr('창·위젯 제목줄의 메뉴(☰)로도 바꿔요'))
+    + section(tr('테마'), segment('appearance', appearanceOf(c), [['light', tr('라이트')], ['dark', tr('다크')], ['system', tr('시스템')]], tr('테마')) + hint(tr('시스템은 Windows의 밝은·어두운 모드를 따라가요.')))
     + section(tr('배경'), `${state.acrylicSupported === false ? '' : toggle('useAcrylic', tr('아크릴(흐림)'), tr('창 뒤를 흐리게 비춰요. 끄면 흐림 없이 그대로 비쳐요.'), c.useAcrylic !== false)}`
       + slider('opacity', tr('불투명도'), 0, 100, c.opacity ?? 70, '%')
       + hint(tr('100%면 단색이고, 낮출수록 뒤가 비쳐요. 창·위젯·설정 창에 함께 적용돼요.') + (state.acrylicSupported === false ? ' ' + tr('이 Windows에서는 아크릴을 쓸 수 없어 흐림 없이 비쳐요.') : ''))
       + `<div class="field"><span>${tr('배경 색')}</span>${bgSwatches(c)}</div>`
       + hint(tr('고르지 않으면 테마(라이트·다크)에 맞춰 바뀌어요. 색을 고르면 배경은 그 색 그대로, 글씨색만 테마를 따라요.')))
     + section(tr('막대 색'), `<div class="preset-grid">${presets.map(([id, name, desc]) => `<button class="preset ${(c.barStyle || 'silk') === id ? 'selected' : ''}" data-config="barStyle" data-value="${id}" data-preview="${id}" aria-pressed="${(c.barStyle || 'silk') === id}"><span class="preset-sample"><i></i><i></i></span><span class="preset-name">${trText(name)}${(c.barStyle || 'silk') === id ? icon('check') : ''}</span><small>${trText(desc)}</small></button>`).join('')}</div>`, tr('경고색이 있을 때는 경고색이 먼저예요'))
-    + section(tr('강조색'), `<div class="color-swatches">${['#8cbbff', '#a99bff', '#79c7b2', '#f1ae8c', '#f29dc1', '#e3cf83'].map(col => `<button style="--swatch:${col}" data-config="accentColor" data-value="${col}" aria-label="${tr('강조색 {color}', { color: col })}" aria-pressed="${c.accentColor === col}">${c.accentColor === col ? icon('check') : ''}</button>`).join('')}<label class="custom-color" title="${tr('직접 고르기')}"><input type="color" value="${hex(c.accentColor)}" aria-label="${tr('강조색 직접 고르기')}" data-color></label></div>`)
+    + section(tr('강조색'), `<div class="color-swatches">${['#8cbbff', '#a99bff', '#79c7b2', '#f1ae8c', '#f29dc1', '#e3cf83'].map(col => `<button style="--swatch:${col}" data-config="accentColor" data-value="${col}" aria-label="${tr('강조색 {color}', { color: col })}" aria-pressed="${c.accentColor === col}">${c.accentColor === col ? icon('check') : ''}</button>`).join('')}<label class="custom-color" title="${tr('직접 고르기')}"><input type="color" value="${hexColor(c.accentColor)}" aria-label="${tr('강조색 직접 고르기')}" data-color></label></div>`)
     + section(tr('서비스 아이콘'), segment('iconStyle', c.iconStyle === 'monochrome' ? 'monochrome' : 'color', [['color', tr('브랜드 색')], ['monochrome', tr('단색')]], tr('서비스 아이콘')))
-    + section(tr('크기와 간격'), slider('fontScale', tr('스케일'), 80, 150, c.fontScale || 100, '%') + slider('cardGap', tr('카드 사이 간격'), 4, 16, c.cardGap ?? 6, 'px'))
+    + section(tr('크기와 간격'), slider('fontScale', tr('스케일'), SCALE_RANGE.min, SCALE_RANGE.max, c.fontScale || 100, '%') + slider('cardGap', tr('카드 사이 간격'), 4, 16, c.cardGap ?? 6, 'px'))
     + section(tr('움직임'), segment('motion', c.motion || 'subtle', [['off', tr('없음')], ['subtle', tr('은은하게')], ['expressive', tr('생동감 있게')]], tr('움직임')) + hint(tr('Windows의 애니메이션 효과 끄기 설정도 함께 따라요.')))
 }
 
 function displayTab(c: WidgetConfig) {
-  const warn = c.warnPercent ?? 20
-  const src = new Set(Object.values(c.valueSource || {}))
+  const { warn, crit } = thresholds(c)
+  const src = new Set(state.accounts.filter(a => a.enabled).map(a => c.valueSource?.[a.id] ?? 'weekly'))
   const common: ValueSource | '' = src.size === 1 ? [...src][0] as ValueSource : src.size === 0 ? 'weekly' : ''
   const accounts = section(tr('여러 계정'), toggle('groupAccounts', tr('같은 서비스 계정 묶기와 추천'), tr('같은 서비스의 계정을 나란히 놓고, 지금 쓰기 좋은 계정(남은 양이 가장 많거나 곧 초기화될 여유가 있는 계정)에 표시해요. 다 쓴 계정에는 넘어갈 계정을 알려 줘요.'), c.groupAccounts !== false)
     + toggle('maskEmail', tr('이메일 가리기'), tr('화면을 공유하거나 녹화할 때 카드 이름·설명·알림의 이메일과 계정 표식을 줄여 보여요. 저장된 이름은 그대로예요.'), c.maskEmail === true))
-  return accounts + section(LANGUAGE_LABEL, segment('language', c.language || 'system', [['system', tr('시스템 따라')], ['ko', LANG_NAMES.ko], ['en', LANG_NAMES.en]], LANGUAGE_LABEL)
-      + hint(tr('시스템 따라: Windows 표시 언어가 한국어면 한국어, 아니면 영어')))
-    + section(tr('큰 숫자'), `<div class="segmented" role="group" aria-label="${tr('큰 숫자 기준')}">${(Object.keys(SOURCE_LABEL) as ValueSource[]).map(k => `<button data-source-all="${k}" aria-pressed="${common === k}">${trText(SOURCE_LABEL[k])}</button>`).join('')}</div>${hint(tr('카드에 크게 보일 한도예요. 카드마다 다르게 하려면 카드의 기준 버튼(주간 ▾)을 누르세요.') + (common ? '' : ' ' + tr('지금은 카드마다 다르게 설정되어 있어요.')))}`)
-    + section(tr('주의·위험 기준'), slider('warnPercent', tr('주의(남은 양)'), 5, 50, warn, '%') + slider('critPercent', tr('위험(남은 양)'), 0, warn, Math.min(warn, c.critPercent ?? 10), '%')
+  return section(tr('큰 숫자'), `<div class="segmented" role="group" aria-label="${tr('큰 숫자 기준')}">${(Object.keys(SOURCE_LABEL) as ValueSource[]).map(k => `<button data-source-all="${k}" aria-pressed="${common === k}">${trText(SOURCE_LABEL[k])}</button>`).join('')}</div>${hint(tr('카드에 크게 보일 한도예요. 카드마다 다르게 하려면 카드의 기준 버튼(주간 ▾)을 누르세요.') + (common ? '' : ' ' + tr('지금은 카드마다 다르게 설정되어 있어요.')))}`)
+    + section(tr('주의·위험 기준'), slider('warnPercent', tr('주의(남은 양)'), 0, 50, warn, '%') + slider('critPercent', tr('위험(남은 양)'), 0, 50, crit, '%')
       + toggle('sortLowFirst', tr('여유가 적은 서비스를 앞으로'), '', !!c.sortLowFirst)
       + hint(tr('큰 숫자 색·알림·속도 주의가 이 기준을 써요. 남은 양이 기준보다 많아도, 지금 속도면 리셋보다 한참 먼저 바닥날 것 같으면 \'속도 주의\'로 알려요.')))
     + `<section class="editor-section"><label class="section-label section-switch">${tr('사용량에 따른 막대 색상 변경')}<input class="switch" type="checkbox" data-toggle="colorByUsage" ${c.colorByUsage !== false ? 'checked' : ''} aria-label="${tr('사용량에 따른 막대 색상 변경')}"><span class="switch-track" aria-hidden="true"></span></label>`
@@ -303,6 +284,7 @@ function displayTab(c: WidgetConfig) {
         ${heatPlacement(c).origin === 'side' ? heatSidePicker(heatPlacement(c).side) : ''}</div>
         <div class="heat-reset-row"><button class="ghost-button" data-heat-reset ${isHeatDefault(c) ? 'disabled' : ''} title="${tr('세기 30% · 퍼짐 30% · 테두리')}">${icon('refresh')}${tr('기본값으로')}</button></div></div></section>`
     + section(tr('보여 줄 정보'), displayTable(c), tr('맨 윗줄은 모든 서비스에 한 번에'))
+    + accounts
     + section(tr('창'), toggle('alwaysOnTop', tr('항상 위에 표시'), tr('다른 창에 가려지지 않아요.'), c.alwaysOnTop !== false)
       + toggle('hideOnFullscreen', tr('전체 화면 앱이 뜨면 숨기기'), tr('같은 모니터에 게임·영상 같은 전체 화면 앱이 뜨면 창을 숨겼다가 끝나면 다시 보여요. 끄면 직접 숨길 때만 사라져요. (작업 표시줄에 붙인 상태에서는 쓰지 않아요)'), c.hideOnFullscreen === true)
       + toggle('locateOnTrayDoubleClick', tr('트레이 아이콘을 두 번 누르면 위치 알려 주기'), tr('창 전체가 한 번 은은하게 반짝여 어디 있는지 알려 줘요. 숨겨 둔 창은 다시 보여요.'), c.locateOnTrayDoubleClick !== false)
@@ -321,7 +303,7 @@ function displayTable(c: WidgetConfig) {
 
 const visibilityOf = (a: AccountConfig) => a.hidden ? 'none' : a.hiddenInDock ? 'window' : 'all'
 /** 바로 열기 한 줄: 아이콘·이름·단축키, 아래에 무엇을 여는지(자동/직접), 오른쪽에 고르기·되돌리기. */
-function openRow(o: { ic: string; title: string; keys: string; kind: string; own?: string; auto?: string; autoText: string; missing: string; pick: string; reset: string; id: string; resetTitle: string }) {
+function openRow(o: { ic: string; title: string; keys: string; kind: string; own?: string; auto?: string; missing: string; pick: string; reset: string; id: string; resetTitle: string }) {
   // 경로만 코드 글꼴(긴 경로는 앞쪽을 줄여 끝부분이 보이게), 앱 이름·'홈 폴더'는 보통 글꼴
   const val = (v: string) => `<span class="sd-path ${/[\\/]/.test(v) ? '' : 'plain'}">${escapeText(v)}</span>`
   const value = o.own ? `<span class="sd-chip own">${tr('직접')}</span>${val(o.own)}`
@@ -333,12 +315,12 @@ function openRow(o: { ic: string; title: string; keys: string; kind: string; own
 }
 function launchRow(a: AccountConfig, s: AppState, kind: 'cli' | 'app') {
   return openRow({ ic: kind === 'cli' ? 'terminal' : 'app', title: kind === 'cli' ? tr('CLI 열기') : tr('앱 열기'), keys: tr('{key}+두 번 클릭', { key: kind === 'cli' ? '<kbd>Ctrl</kbd>' : '<kbd>Shift</kbd>' }),
-    kind, own: kind === 'cli' ? a.launchCli : a.launchApp, auto: s.launchers?.[a.id]?.[kind], autoText: '', missing: tr('이 PC에서 찾지 못했어요 · 직접 골라 주세요'),
+    kind, own: kind === 'cli' ? a.launchCli : a.launchApp, auto: s.launchers?.[a.id]?.[kind], missing: tr('이 PC에서 찾지 못했어요 · 직접 골라 주세요'),
     pick: 'data-launch-pick', reset: 'data-launch-auto', id: escapeText(a.id), resetTitle: tr('자동으로 찾기') })
 }
 /** CLI를 열 때 시작 폴더(기본 홈 폴더). */
 function cwdRow(a: AccountConfig) {
-  return openRow({ ic: 'folder', title: tr('CLI 시작 폴더'), keys: '', kind: 'cwd', own: a.launchCwd, auto: tr('홈 폴더'), autoText: '', missing: '',
+  return openRow({ ic: 'folder', title: tr('CLI 시작 폴더'), keys: '', kind: 'cwd', own: a.launchCwd, auto: tr('홈 폴더'), missing: '',
     pick: 'data-cwd-pick', reset: 'data-cwd-reset', id: escapeText(a.id), resetTitle: tr('홈 폴더로') })
 }
 
@@ -347,9 +329,12 @@ function statusOf(a: AccountConfig, s: AppState): [string, string] {
   if (!a.enabled) return [tr('조회 꺼짐'), 'off']
   if (a.hidden) return [tr('숨김'), 'off']
   if (a.provider === 'custom') return [tr('직접 입력'), 'ok']
-  const expired = !!u?.errorMessage && /로그인.*만료/.test(u.errorMessage) // i18n-ok (서비스가 msg로 만든 한국어 원문을 읽는다)
-  if (expired) return [u?.status === 'stale' ? tr('로그인 만료 · 마지막 값') : tr('로그인 만료'), 'warn']
-  return u?.status === 'ready' ? (u.isEstimated ? [tr('추정값'), 'warn'] : [tr('연결됨'), 'ok']) : u?.status === 'stale' ? [tr('갱신 지연'), 'warn'] : u?.status === 'loading' ? [tr('확인 중'), 'off'] : [tr('연결 안 됨'), 'bad']
+  if (!u) return [tr('연결 안 됨'), 'bad']
+  if (u.status === 'ready') return u.isEstimated ? [tr('추정값'), 'warn'] : [tr('연결됨'), 'ok']
+  if (u.status === 'stale') return [staleNotice(u).kind === 'login' ? tr('로그인 만료 · 마지막 값') : tr('갱신 지연'), 'warn']
+  // 나머지는 카드·명령 찾기와 같은 판정과 같은 말을 쓴다.
+  const st = cardStatus(u, serviceModel(u), 0, 0, false)
+  return [st.label, st.tone === 'danger' ? 'bad' : st.tone === 'warn' ? 'warn' : 'off']
 }
 function servicesTab(s: AppState) {
   const rows = s.accounts.map((a, index) => {
@@ -365,7 +350,7 @@ function servicesTab(s: AppState) {
     const detail = open ? `<div class="svc-detail" id="svc-detail-${id}">
         <div class="sd-group">
           <div class="sd-title">${tr('표시')}</div>
-          <label class="sd-row"><span class="sd-label"><b>${tr('이름')}</b></span><input type="text" class="text-input sd-input" data-name-input="${id}" value="${name}" maxlength="60" aria-label="${tr('{name} 이름', { name })}"></label>
+          <label class="sd-row"><span class="sd-label"><b>${tr('이름')}</b></span><input type="text" class="text-input sd-input" data-name-input="${id}" value="${escapeText(a.fullName ?? a.name)}" maxlength="60" aria-label="${tr('{name} 이름', { name })}"></label>
           <div class="sd-row stack"><span class="sd-label"><b>${tr('평소 색')}</b><small>${tr('여유가 있을 때 그래프에 쓰는 색')}</small></span><div class="color-choice">${segmentRaw(barChoice(a), [['brand', tr('서비스 색')], ['green', tr('초록')], ['custom', tr('직접')]], `data-barcolor`, id, tr('{name} 평소 색', { name }))}<label class="color-dot ${barChoice(a) === 'custom' ? '' : 'muted'}" title="${tr('색 고르기')}" style="--swatch:${barSwatch(a, u?.brandColor)}"><input type="color" data-barcolor-pick="${id}" value="${barSwatch(a, u?.brandColor)}" aria-label="${tr('{name} 평소 색 직접 고르기', { name })}"></label></div></div>
           <div class="sd-row stack"><span class="sd-label"><b>${tr('보일 곳')}</b><small>${visNote}</small></span><div class="segmented" role="group" aria-label="${tr('{name} 보일 곳', { name })}">${[['all', tr('모두'), tr('창·위젯·작업 표시줄 독 모두에 보여요')], ['window', tr('창·위젯만'), tr('작업 표시줄 독에서만 빼요')], ['none', tr('숨김'), tr('어디에도 보이지 않아요(조회는 계속해요)')]].filter(([v]) => v !== 'window' || s.dockSupported !== false).map(([v, t, d]) => `<button data-visibility="${v}" data-id="${id}" aria-pressed="${vis === v}" title="${d}">${t}</button>`).join('')}</div></div>
           ${scopedNames.length ? `<label class="sd-row"><span class="sd-label"><b>${tr('{names} 한도', { names: escapeText(scopedNames.join('·')) })}</b><small>${tr('모델 전용 주간 한도도 카드에')}</small></span><input class="switch" type="checkbox" data-scoped="${id}" ${a.showScoped === false ? '' : 'checked'}><span class="switch-track" aria-hidden="true"></span></label>` : ''}
@@ -385,17 +370,18 @@ function servicesTab(s: AppState) {
       ${detail}</div>`
   }).join('')
   const added = new Set(s.accounts.map(a => a.id))
-  const found = (detected || []).map(app => `<div class="found-row">${renderAiIcon(app.provider, app.name, s.config.iconStyle, 22)}<span class="svc-text"><b>${escapeText(app.name)}</b><small>${app.running ? tr('실행 중') : app.installed ? tr('설치됨') : tr('찾을 수 있음')}</small></span>${added.has(app.id) ? `<span class="pill">${tr('추가됨')}</span>` : `<button class="ghost-button accent" data-add-app="${escapeText(app.id)}">${icon('plus')}${tr('추가')}</button>`}</div>`).join('')
+  const addable = (detected || []).filter(app => !added.has(app.id))
+  const found = addable.map(app => `<div class="found-row">${renderAiIcon(app.provider, app.name, s.config.iconStyle, 22)}<span class="svc-text"><b>${escapeText(app.name)}</b><small>${app.running ? tr('실행 중') : app.installed ? tr('설치됨') : tr('찾을 수 있음')}</small></span><button class="ghost-button accent" data-add-app="${escapeText(app.id)}">${icon('plus')}${tr('추가')}</button></div>`).join('')
   const custom = addingCustom ? `<div class="custom-form">
       <label class="field"><span>${tr('이름')}</span><input type="text" class="text-input" data-custom="name" maxlength="60" placeholder="${tr('예: 회사 Claude')}" value="${escapeText(customDraft.name)}"></label>
-      <div class="field-row"><label class="field"><span>${tr('5시간 남은 양(%)')}</span><input type="number" class="text-input" data-custom="p5" min="0" max="100" value="${escapeText(customDraft.p5)}"></label><label class="field"><span>${tr('주간 남은 양(%)')}</span><input type="number" class="text-input" data-custom="pw" min="0" max="100" value="${escapeText(customDraft.pw)}"></label><label class="field narrow"><span>${tr('색')}</span><input type="color" class="color-input" data-custom="color" value="${hex(customDraft.color)}"></label></div>
+      <div class="field-row"><label class="field"><span>${tr('5시간 남은 양(%)')}</span><input type="number" class="text-input" data-custom="p5" min="0" max="100" value="${escapeText(customDraft.p5)}"></label><label class="field"><span>${tr('주간 남은 양(%)')}</span><input type="number" class="text-input" data-custom="pw" min="0" max="100" value="${escapeText(customDraft.pw)}"></label><label class="field narrow"><span>${tr('색')}</span><input type="color" class="color-input" data-custom="color" value="${hexColor(customDraft.color)}"></label></div>
       <div class="svc-actions"><button class="primary-button" data-custom-save>${tr('추가')}</button><button class="ghost-button" data-custom-cancel>${tr('취소')}</button></div>
     </div>` : `<button class="secondary-button" data-custom-open>${icon('plus')}${tr('숫자를 직접 넣는 카드 추가')}</button>`
   const home = addingHome ? homeForm() : `<button class="secondary-button" data-home-open>${icon('plus')}${tr('폴더로 계정 추가 (앱 프로필·CLI 로그인 폴더)')}</button>`
-  return section(tr('서비스'), `<div class="svc-list">${rows || hint(tr('아직 서비스가 없어요. 아래에서 추가하세요.'))}</div>`, tr('눌러서 이름·보일 곳·순서를 바꿔요'))
+  return section(tr('내 서비스'), `<div class="svc-list">${rows || hint(tr('아직 서비스가 없어요. 아래에서 추가하세요.'))}</div>`, tr('눌러서 이름·보일 곳·순서를 바꿔요'))
     + hint(tr('스위치를 끄면 그 서비스의 사용량을 조회하지 않아요. 창이나 위젯에서 카드를 끌어 순서를 바꿀 수도 있어요.'))
     + toggle('hideDisconnected', tr('연결 안 된 서비스 숨기기'), tr('한 번도 연결된 적 없는 카드를 화면에서 빼요. 한 번이라도 연결됐던 카드는 끊겨도 마지막 값과 ! 표시로 계속 보여 줘요.'), !!s.config.hideDisconnected)
-    + section(tr('서비스 추가'), `<div class="found-list">${detecting ? hint(tr('이 PC의 로그인을 찾는 중…')) : found || hint(tr('찾은 앱이 없어요. Claude·Codex·Antigravity·Grok·Cursor·GitHub Copilot·Gemini CLI에 로그인한 뒤 다시 찾아 보세요.'))}</div>${home}${custom}`, `<button class="link-button" data-redetect ${detecting ? 'disabled' : ''}>${tr('다시 찾기')}</button>`)
+    + section(tr('서비스 추가'), `<div class="found-list">${detecting ? hint(tr('이 PC의 로그인을 찾는 중…')) : found || detected?.length ? found || hint(tr('이 PC에서 찾은 앱은 모두 추가했어요.')) : hint(tr('찾은 앱이 없어요. Claude·Codex·Antigravity·Grok·Cursor·GitHub Copilot·Gemini CLI에 로그인한 뒤 다시 찾아 보세요.'))}</div>${home}${custom}`, `<button class="link-button" data-redetect ${detecting ? 'disabled' : ''}>${tr('다시 찾기')}</button>`)
     + advanced('profiles', profilesPanel(s), tr('앱 프로필 폴더'))
     + advanced('services', `<button class="secondary-button danger" data-reset-defaults>${tr('기본 서비스 목록으로 되돌리기')}</button>${hint(tr('직접 추가하거나 뺀 카드를 지우고, 이 PC에서 찾은 서비스로 목록을 새로 만들어요.'))}`)
 }
@@ -444,7 +430,7 @@ function profilesPanel(s: AppState) {
 }
 
 function alertsTab(s: AppState) {
-  const c = s.config, on = c.notifyEnabled !== false, warn = c.warnPercent ?? 20, crit = Math.min(warn, c.critPercent ?? 10)
+  const c = s.config, on = c.notifyEnabled !== false, { warn, crit } = thresholds(c)
   const muted = new Set(c.notifyMuted || [])
   // 서비스마다 실제로 있는 한도만 보여 준다(주간 전용 계정은 주간만).
   const rows = s.accounts.filter(a => a.enabled).map(a => {
@@ -469,8 +455,6 @@ function alertsTab(s: AppState) {
     + '</div>'
 }
 
-const SHORTCUT_DEFAULTS = { toggle: 'Ctrl+Alt+U', lock: 'Ctrl+Alt+L', cycle: 'Ctrl+Alt+D' }
-type ShortcutKey = keyof typeof SHORTCUT_DEFAULTS
 /** 웹 페이지로 보기: 켜기, 다른 기기 접속, 포트, 접속 암호, 접속 주소. 페이지에서는 보기만 할 수 있다. */
 function webSection(s: AppState) {
   const c = s.config, w = s.web
@@ -494,12 +478,14 @@ function generalTab(s: AppState) {
   const saved = Object.keys(c.layoutsByMonitor || {}).length
   const interval = INTERVALS.some(i => i[0] === c.refreshIntervalSec) ? c.refreshIntervalSec : 60
   const row = (k: ShortcutKey, label: string) => `<div class="sc-row"><span class="sc-label">${label}</span><input class="sc-input" data-shortcut="${k}" readonly value="${escapeText(sc[k] || '')}" placeholder="${tr('꺼짐')}" aria-label="${tr('{label} 단축키(누른 뒤 새 조합 입력)', { label })}"><button class="tool" data-sc-clear="${k}" title="${tr('끄기')}" aria-label="${tr('{label} 단축키 끄기', { label })}">${icon('close')}</button><button class="sc-reset" data-sc-default="${k}" ${sc[k] === SHORTCUT_DEFAULTS[k] ? 'disabled' : ''}>${tr('기본값')}</button></div>`
-  return section(tr('시작과 갱신'), toggle('openAtLogin', tr('Windows를 켤 때 함께 시작'), '', c.openAtLogin !== false)
+  return section(LANGUAGE_LABEL, segment('language', c.language || 'system', [['system', tr('시스템 따라')], ['ko', LANG_NAMES.ko], ['en', LANG_NAMES.en]], LANGUAGE_LABEL)
+      + hint(tr('시스템 따라: Windows 표시 언어가 한국어면 한국어, 아니면 영어')))
+    + section(tr('시작과 갱신'), toggle('openAtLogin', tr('컴퓨터를 켤 때 함께 시작'), '', c.openAtLogin !== false)
       + `<div class="field"><span>${tr('사용량 확인 간격')}</span><div class="segmented" role="group" aria-label="${tr('사용량 확인 간격')}">${INTERVALS.map(([v, t]) => `<button data-interval="${v}" aria-pressed="${interval === v}">${trText(t)}</button>`).join('')}</div></div>`
       + hint(tr('간격이 짧으면 숫자가 빨리 바뀌지만 서비스의 조회 제한에 걸릴 수 있어요. Claude는 간격과 관계없이 2분에 한 번만 물어봐요.')))
     + section(tr('트레이'), toggle('trayShowNumber', tr('트레이 아이콘에 남은 % 표시'), tr('가장 빠듯한 서비스의 남은 양을 보여 주고, 주의·위험이면 색이 바뀌어요. 창을 숨겨도 볼 수 있어요.'), c.trayShowNumber !== false))
     + section(tr('클릭 통과'), toggle('clickThrough', tr('창 클릭 통과 잠금'), tr('창을 눌러도 그 뒤의 프로그램이 눌려요. 마우스로는 풀 수 없으니 단축키나 트레이 메뉴로 푸세요. (작업 표시줄에 붙인 상태에서는 쓰지 않아요)'), !!c.clickThrough))
-    + section(tr('단축키'), `<div class="sc-list">${row('toggle', tr('창·작업 표시줄 독 보이기·숨기기'))}${row('lock', tr('클릭 통과 잠금·풀기'))}${row('cycle', tr('다음 디자인'))}</div>
+    + section(tr('단축키'), `<div class="sc-list">${SHORTCUT_KEYS.map(k => row(k, trText(SHORTCUT_NAMES[k]))).join('')}</div>
       ${hint(tr('칸을 누르고 새 조합(Ctrl·Alt·Shift + 글자)을 누르세요. Esc는 취소, Backspace는 끄기예요.'))}
       ${errors.length ? hint(tr('등록하지 못한 단축키: {keys} — 다른 앱이 쓰고 있을 수 있어요. 다른 조합으로 바꿔 주세요.', { keys: escapeText(errors.join(', ')) }), 'warn-text') : ''}`)
     + webSection(s)
@@ -518,7 +504,7 @@ function generalTab(s: AppState) {
 function updateText(s: AppState) {
   const u = s.update
   if (!u || u.status === 'unsupported' || u.status === 'idle') return ''
-  const at = u.checkedAt ? new Date(u.checkedAt).toLocaleTimeString(locale(), { hour: '2-digit', minute: '2-digit' }) : ''
+  const at = u.checkedAt ? clockText(Date.parse(u.checkedAt)) : ''
   const version = escapeText(u.version || '')
   return u.status === 'checking' ? tr('새 버전 확인 중…')
     : u.status === 'downloading' ? tr('새 버전 {version} 받는 중 {percent}%', { version, percent: u.percent ?? 0 })
@@ -539,14 +525,20 @@ function shortcutFromEvent(e: KeyboardEvent): string | null {
 }
 
 /* ---------- 이벤트 ---------- */
-function notify(message: string) {
-  const toast = root.querySelector<HTMLElement>('.toast'); if (!toast) return
-  clearTimeout(toastTimer); toast.textContent = message; toast.classList.add('visible')
-  toastTimer = setTimeout(() => toast.classList.remove('visible'), 2400)
+/** 저장한 뒤 제목줄에 '저장했어요'를 잠깐 띄운다. */
+let savedShown = false, savedTimer: ReturnType<typeof setTimeout>
+function showSaved() {
+  savedShown = true
+  clearTimeout(savedTimer)
+  savedTimer = setTimeout(() => { savedShown = false; root.querySelector('.s-saved')?.classList.remove('on') }, 1600)
 }
 async function update(patch: Partial<WidgetConfig>) {
-  try { draft = null; const next = await window.api.updateConfig(patch); renderSettings(next, true) }
-  catch { notify(tr('설정을 저장하지 못했어요. 다시 시도해 주세요.')) }
+  try {
+    draft = null
+    const next = await window.api.updateConfig(patch)
+    showSaved()
+    renderSettings(next, true)
+  } catch { notify(tr('설정을 저장하지 못했어요. 다시 시도해 주세요.')) }
 }
 /** 색 점 편집기: 점 끌기·띠 누르기(추가)·위치·색·지우기·기본값. 끄는 동안은 미리보기만, 놓으면 저장. */
 function bindGradient(body: HTMLElement) {
@@ -563,7 +555,7 @@ function bindGradient(body: HTMLElement) {
     gsel = Number(h.dataset.gs)
     const list = stops().map(s => ({ ...s })), s = list[gsel], at0 = s.at
     // 처음 누른 곳 기준으로 화면 좌표 차이만 본다(창 크기·확대가 바뀌어도 튀지 않게).
-    const x0 = e.screenX, w = track.getBoundingClientRect().width * (number(config().fontScale, 80, 150, 100) / 100)
+    const x0 = e.screenX, w = track.getBoundingClientRect().width * (scaleOf(config()))
     ed.querySelectorAll('[data-gs]').forEach(o => o.setAttribute('aria-pressed', String(o === h)))
     h.setPointerCapture(e.pointerId)
     let moved = false
@@ -606,12 +598,12 @@ function bindScaleSlider(body: HTMLElement) {
   el.onpointerdown = e => {
     if (e.button !== 0) return
     e.preventDefault(); el.focus()
-    const min = Number(el.min), max = Number(el.max), r = el.getBoundingClientRect(), zoom = number(config().fontScale, 80, 150, 100) / 100
+    const min = Number(el.min), max = Number(el.max), r = el.getBoundingClientRect(), zoom = scaleOf(config())
     const thumb = 16, span = Math.max(1, r.width - thumb)
     // 누른 곳의 값에서 시작(막대를 누르면 그 자리로), 그 뒤로는 처음 누른 화면 위치와의 차이만 본다.
     const v0 = min + Math.max(0, Math.min(1, (e.clientX - r.left - thumb / 2) / span)) * (max - min), x0 = e.screenX
     const show = (v: number) => {
-      el.value = String(v); el.closest('label')!.querySelector('output')!.textContent = `${v}%`
+      setSlider(el, v)
       draft = { ...config(), fontScale: v }; renderPreview()
     }
     show(Math.round(v0))
@@ -664,7 +656,9 @@ function bindEvents() {
   })
   body.querySelectorAll<HTMLInputElement>('[data-range]').forEach(el => {
     el.oninput = () => {
-      el.closest('label')!.querySelector('output')!.textContent = `${el.value}${el.dataset.unit || ''}`
+      // 두 기준의 눈금은 같게 두고(0~50) 범위는 여기서 지킨다: 주의는 5% 이상, 위험은 주의를 넘지 못한다.
+      const v = Number(el.value), key = el.dataset.range
+      setSlider(el, key === 'critPercent' ? Math.min(v, thresholds(config()).warn) : key === 'warnPercent' ? Math.max(v, 5) : v)
       // 끄는 동안에는 미리보기에만 반영한다.
       draft = { ...config(), [el.dataset.range!]: Number(el.value) }
       applyAppearance(draft)
@@ -708,10 +702,13 @@ function bindEvents() {
   const savePw = async () => {
     const v = body.querySelector<HTMLInputElement>('[data-web-pw]')?.value || ''
     if (v.length < 4) { notify(tr('암호는 4자 이상으로 정해 주세요.')); return }
-    notify(await window.api.setWebPassword(v) ? tr('접속 암호를 정했어요.') : tr('암호를 저장하지 못했어요.'))
+    const ok = await window.api.setWebPassword(v), field = body.querySelector<HTMLInputElement>('[data-web-pw]')
+    if (ok && field) { field.value = ''; field.blur() }
+    notify(ok ? tr('접속 암호를 정했어요.') : tr('암호를 저장하지 못했어요.'))
   }
   onClickOf('[data-web-pw-save]', () => { void savePw() })
-  body.querySelector<HTMLInputElement>('[data-web-pw]')?.addEventListener('keydown', e => { if (e.key === 'Enter') void savePw() })
+  const pw = body.querySelector<HTMLInputElement>('[data-web-pw]')
+  if (pw) pw.onkeydown = e => { if (e.key === 'Enter') void savePw() }
   onClickOf('[data-web-pw-clear]', () => { void window.api.setWebPassword(null).then(() => notify(tr('접속 암호를 없앴어요.'))) })
   onClickOf('[data-web-open]', () => { void window.api.openWeb() })
   onClickOf('[data-open-about]', () => { void window.api.openAbout() })
@@ -776,9 +773,10 @@ function bindEvents() {
   body.querySelectorAll<HTMLElement>('[data-order]').forEach(el => el.onclick = () => run(window.api.reorderAccount(el.dataset.id!, el.dataset.order as 'up' | 'down'), tr('순서를 저장하지 못했어요.')))
   body.querySelectorAll<HTMLElement>('[data-remove]').forEach(el => el.onclick = () => {
     const a = state.accounts.find(x => x.id === el.dataset.remove); if (!a) return
-    if (!confirm(tr('\'{name}\'을(를) 목록에서 뺄까요?\n다시 넣으려면 \'서비스 추가\'에서 추가하세요.', { name: a.name }))) return
     expanded = ''
-    run(window.api.removeAccount(a.id), tr('목록에서 빼지 못했어요.'))
+    run(window.api.removeAccount(a.id).then(() => notify(tr('\'{name}\'을(를) 목록에서 뺐어요.', { name: a.name }), {
+      label: tr('실행 취소'), run: () => run(window.api.undoRemoveAccount(a.id), tr('되돌리지 못했어요.')),
+    })), tr('목록에서 빼지 못했어요.'))
   })
   onClickOf('[data-redetect]', () => { void detectApps(); void window.api.refreshQuota() })
   body.querySelectorAll<HTMLElement>('[data-add-app]').forEach(el => el.onclick = () => {
@@ -851,8 +849,7 @@ function bindEvents() {
       renderSettings(r.state || state, true)
     } catch { deepScanning = false; notify(tr('찾지 못했어요.')); renderSettings(state, true) }
   })
-  onClickOf('[data-reset-defaults]', () => {
-    if (!confirm(tr('서비스 목록을 기본으로 되돌릴까요?\n직접 추가한 카드와 바꾼 이름이 사라져요.'))) return
-    run(window.api.resetDefaultAccounts(), tr('되돌리지 못했어요.'))
+  onClickOf('[data-reset-defaults]', async () => {
+    if (await confirmDialog({ title: tr('서비스 목록을 기본으로 되돌릴까요?'), text: tr('직접 추가한 카드와 바꾼 이름이 사라지고, 되돌릴 수 없어요.'), yes: tr('되돌리기') })) run(window.api.resetDefaultAccounts(), tr('되돌리지 못했어요.'))
   })
 }

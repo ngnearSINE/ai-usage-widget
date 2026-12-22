@@ -4,12 +4,10 @@ head, title, meta, link, script {
 
 :root {
   --bg-alpha: 0.85;
-  --taskbar-bg: rgba(22, 22, 26, var(--bg-alpha));
-  --taskbar-border: rgba(255, 255, 255, 0.1);
-  --text-main: #f3f4f6;
-  --text-muted: #9ca3af;
-  --text-dim: #6b7280;
-  --bar-bg: rgba(255, 255, 255, 0.12);
+  --taskbar-bg: rgba(var(--surface), var(--bg-alpha));
+  --taskbar-border: var(--line-strong);
+  --text-main: #f3f3f3;
+  --text-dim: #8c8c8c;
 }
 
 * {
@@ -82,8 +80,6 @@ body.is-widget-view #app {
   box-sizing: border-box;
   border-radius: 6px;
   background: var(--taskbar-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   border: 1px solid var(--taskbar-border);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
   cursor: pointer;
@@ -91,8 +87,7 @@ body.is-widget-view #app {
 }
 
 .widget-root:hover {
-  background: rgba(36, 36, 44, 0.95);
-  border-color: rgba(255, 255, 255, 0.25);
+  background: var(--surface-hover);
 }
 
 .widget-root:active {
@@ -102,20 +97,18 @@ body.is-widget-view #app {
 /* 배경 카드 미표시 모드: 작업표시줄과 투명 일체화 (최소 알파로 마우스 클릭 감지) */
 .widget-root.no-card-bg {
   background: rgba(0, 0, 0, 0.005) !important;
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
   border: none !important;
   box-shadow: none !important;
   padding: 1px 4px;
 }
 
 .widget-root.no-card-bg:hover {
-  background: rgba(255, 255, 255, 0.08) !important;
+  background: var(--hover) !important;
   border-radius: 6px;
 }
 
 .widget-root.no-card-bg .account-item + .account-item {
-  border-left: 1px solid rgba(255, 255, 255, 0.12);
+  border-left: 1px solid var(--line-strong);
   padding-left: 10px;
 }
 
@@ -130,8 +123,8 @@ body.is-widget-view #app {
   width: 10px;
   height: 10px;
   border-radius: 50%;
-  background-color: #ffffff;
-  box-shadow: 0 0 6px rgba(255, 255, 255, 0.8), 0 0 12px rgba(255, 255, 255, 0.3);
+  background-color: var(--ink);
+  box-shadow: 0 0 6px color-mix(in srgb, var(--ink) 60%, transparent);
   display: inline-block;
   transition: transform 0.2s ease, box-shadow 0.2s ease;
   animation: pulseDot 2.4s infinite ease-in-out;
@@ -139,7 +132,7 @@ body.is-widget-view #app {
 
 .widget-root:hover .white-circle-dot {
   transform: scale(1.25);
-  box-shadow: 0 0 10px rgba(255, 255, 255, 1), 0 0 16px rgba(255, 255, 255, 0.6);
+  box-shadow: 0 0 10px var(--ink);
 }
 
 @keyframes pulseDot {
@@ -163,7 +156,7 @@ body.is-widget-view #app {
 
 .account-item + .account-item {
   padding-left: 10px;
-  border-left: 1px solid rgba(255, 255, 255, 0.1);
+  border-left: 1px solid var(--line-strong);
 }
 
 /* ============================================================ */
@@ -179,26 +172,6 @@ body.is-widget-view #app {
     opacity: 1;
     transform: translateY(0) scale(1);
   }
-}
-
-@keyframes spin {
-  100% { transform: rotate(360deg); }
-}
-
-/* 계정 카드 */
-.card {
-  background: rgba(255, 255, 255, 0.04);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 8px;
-  padding: 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  transition: border-color 0.15s ease;
-}
-
-.card:hover {
-  border-color: rgba(255, 255, 255, 0.16);
 }
 
 /* 위젯 바: 쿼터 숫자를 그릴 수 없는 계정 */

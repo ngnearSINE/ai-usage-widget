@@ -13,12 +13,6 @@ export interface QuotaInfo {
   isExhausted?: boolean
 }
 
-export interface ModelQuotaDetail {
-  modelId: string
-  displayName: string
-  quota: QuotaInfo
-}
-
 export interface AccountUsage {
   everConnected?: boolean // 한 번이라도 값을 받은 적 있는 계정(연결이 끊겨도 숨기지 않음)
   pending?: boolean // 앱을 막 켜서 마지막 값을 먼저 보여 주며 새 값을 확인하는 중
@@ -44,13 +38,13 @@ export interface AccountUsage {
   scopedQuotas?: Array<{ label: string; quota: QuotaInfo }> // 모델 전용 주간 한도(예: Claude 팀의 Fable). 주간 한도 안의 별도 몫
   barColor?: string // 계정 설정의 평소 색을 CSS 색으로 푼 값(ownColor). 없으면 서비스 색
   scopedHidden?: string[] // 계정 설정으로 숨긴 모델 전용 한도 이름(설정 화면이 스위치를 보여 주는 데 쓴다)
-  models?: ModelQuotaDetail[]
   updatedAt: string
 }
 
 export interface AccountConfig {
   id: string
   name: string
+  fullName?: string // 화면으로 보내는 상태에만: '이메일 가리기'로 name을 줄였을 때의 원래 이름(이름 바꾸기 칸용)
   provider: ProviderType
   enabled: boolean
   hidden?: boolean
@@ -98,14 +92,14 @@ export interface WidgetConfig {
   warnTintSide?: HeatSide // '한쪽'일 때 방향(기본 왼쪽 위)
   autoUpdate?: boolean // 새 버전 자동 확인·다운로드(기본 켬, 설치판만)
   updateHour?: number // 자동 설치 시각(PC 시각 0~23시, 기본 3시)
+  updateNotified?: string // '준비됐어요' 알림을 이미 보낸 버전(켤 때마다 되풀이하지 않게)
   barStops?: Array<{ at: number; color: string }> // 사용량에 따른 막대 색 그라데이션 색 점(비우면 기본)
   colorMode?: 'step' | 'smooth' // 경고색으로 바뀌는 방식: 기준에서 한 번에(기본) / 남은 양에 따라 부드럽게
   showUsedPercent?: boolean // true: 소모량(%) 표시, false/미설정: 남은량(%) 표시 (작업표시줄 바)
   placementMode?: 'docked' | 'floating' // 작업표시줄 내부 도킹 vs 작업표시줄 바로 위 플로팅
   alwaysOnTop?: boolean // '작업 표시줄 바로 위' 플로팅 모드 시 항상 위에 표시 여부 (기본: true)
   showCardBackground?: boolean // 배경 카드 박스 표시 여부 (false 시 완전 투명/작업표시줄 일체화)
-  openAtLogin?: boolean // 윈도우 시작 시 자동 실행
-  doubleClickToOpenPopup?: boolean // true면 위젯 더블클릭으로만 상세 팝업 열기 (기본 false)
+  openAtLogin?: boolean // 컴퓨터를 켤 때 함께 시작
   uiVersion?: number
   windowBounds?: { x: number; y: number; width: number; height: number }
   focusId?: string // 집중 모드로 보던 카드(계정 id). 앱을 다시 켜도 이어서 본다
@@ -187,6 +181,7 @@ export interface AppState {
   acrylicSupported?: boolean
   launchers?: Record<string, { cli?: string; app?: string }> // 자동으로 찾은 CLI·앱(설정 화면 표시용)
   dockSupported?: boolean // 작업 표시줄 도킹 가능(Windows만)
+  taskbarLight?: boolean // 작업 표시줄이 밝은 색인지(독의 글씨색)
   lang?: 'ko' | 'en' // 지금 화면 언어(설정과 시스템 언어로 메인이 정함)
   config: WidgetConfig
   accounts: AccountConfig[]

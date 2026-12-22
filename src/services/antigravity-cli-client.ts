@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
-import { formatCountdown } from '../common/time-utils.js'
-import type { AccountConfig, AccountUsage, ModelQuotaDetail, QuotaInfo } from '../common/types.js'
+import type { AccountConfig, AccountUsage } from '../common/types.js'
+import { failedUsage, quotaFromUsed } from './usage-quota.js'
 import { findExecutable } from './platform-paths.js'
 import { msg } from '../common/i18n.js'
 
@@ -46,9 +46,14 @@ interface AgyUsageResponse {
 }
 
 const CLI_TIMEOUT_MS = 15000
+// 조회마다 프로그램을 띄우므로 조회 간격을 아주 짧게 정해도 1분에 한 번만 묻는다(실패는 기억하지 않는다).
+const MIN_INTERVAL_MS = 55e3
+
+const quotaOf = (x: { b: AgyBucket; f: number }) => quotaFromUsed(100 - Math.round(x.f * 100), x.b.reset_time)
 
 export class AntigravityCliClient {
   private static cachedPath?: string
+  private static last?: { at: number; usage: AccountUsage }
 
   /** PATH(·Linux 사용자 설치 위치) → %LOCALAPPDATA%\agy\bin 순으로 agy 탐색 */
   private static findAgy(): string | null {
@@ -96,19 +101,6 @@ export class AntigravityCliClient {
     })
   }
 
-  private static quotaOf(fraction: number, resetTime?: string): QuotaInfo {
-    // percentLeft 를 먼저 구하고 percentUsed 는 그 보수로 계산해야 둘의 합이 항상 100이 된다
-    const percentLeft = Math.round(fraction * 100)
-    return {
-      remainingFraction: fraction,
-      percentLeft,
-      percentUsed: 100 - percentLeft,
-      resetTime,
-      resetCountdown: formatCountdown(resetTime),
-      isExhausted: fraction <= 0.01
-    }
-  }
-
   /** 0~1 범위의 유효한 수치일 때만 반환. 필드 누락/스키마 변경을 '100% 남음'으로 해석하지 않는다 */
   private static fracOf(b: AgyBucket): number | null {
     const v = b.remaining_fraction
@@ -129,26 +121,16 @@ export class AntigravityCliClient {
     // 헤드라인: 모든 그룹의 버킷 중 가장 빠듯한 값 (5시간 / 주간). 수치가 없는 버킷은 건너뛴다
     let primary: { b: AgyBucket; f: number } | undefined
     let weekly: { b: AgyBucket; f: number } | undefined
-    const models: ModelQuotaDetail[] = []
 
     for (const g of groups) {
-      let tightest: { b: AgyBucket; f: number } | undefined
       for (const b of g.buckets ?? []) {
         const f = this.fracOf(b)
         if (f === null) continue
-        if (!tightest || f < tightest.f) tightest = { b, f }
         if (b.window === 'weekly') {
           if (!weekly || f < weekly.f) weekly = { b, f }
         } else if (b.window === '5h') {
           if (!primary || f < primary.f) primary = { b, f }
         }
-      }
-      if (tightest) {
-        models.push({
-          modelId: g.name || 'group',
-          displayName: g.name || 'Antigravity',
-          quota: this.quotaOf(tightest.f, tightest.b.reset_time)
-        })
       }
     }
 
@@ -170,33 +152,24 @@ export class AntigravityCliClient {
       tier: 'Antigravity CLI',
       status: 'ready',
       isWeeklyOnly,
-      primaryQuota: this.quotaOf(head.f, head.b.reset_time),
-      weeklyQuota: weekly ? this.quotaOf(weekly.f, weekly.b.reset_time) : undefined,
-      models,
+      primaryQuota: quotaOf(head),
+      weeklyQuota: weekly && quotaOf(weekly),
       updatedAt: new Date().toISOString()
     }
   }
 
   public static async fetchUsage(account: AccountConfig): Promise<AccountUsage> {
+    if (this.last && Date.now() - this.last.at < MIN_INTERVAL_MS) return { ...this.last.usage, id: account.id, name: account.name || this.last.usage.name }
     try {
       const agyPath = this.findAgy()
       if (!agyPath) throw new AgyError('ANTIGRAVITY_CLI_NOT_FOUND')
-      return this.toUsage(account, await this.runUsage(agyPath))
+      const usage = this.toUsage(account, await this.runUsage(agyPath))
+      this.last = { at: Date.now(), usage }
+      return usage
     } catch (e) {
       const code: AgyErrorCode = e instanceof AgyError ? e.code : 'ANTIGRAVITY_QUOTA_UNAVAILABLE'
       console.warn('[AntigravityCli]', e instanceof Error ? e.message : e)
-      return {
-        id: account.id,
-        name: account.name || 'Antigravity',
-        provider: 'antigravity',
-        iconLetter: 'A',
-        brandColor: '#2563EB',
-        status: 'error',
-        errorMessage: `${ERROR_TEXT[code]} (${code})`,
-        primaryQuota: this.quotaOf(1),
-        weeklyQuota: this.quotaOf(1),
-        updatedAt: new Date().toISOString()
-      }
+      return failedUsage(account, { name: 'Antigravity', letter: 'A', color: '#2563EB' }, 'error', `${ERROR_TEXT[code]} (${code})`)
     }
   }
 }

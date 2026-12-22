@@ -5,7 +5,6 @@ import { promisify } from 'util'
 import { fileURLToPath } from 'url'
 import { app, screen, type BrowserWindow } from 'electron'
 import type { WidgetConfig } from '../common/types.js'
-import { calculateWidgetPosition } from './taskbar-position.js'
 
 const execFileAsync = promisify(execFile)
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -151,16 +150,18 @@ class HelperDaemon {
       buffer = lines.pop() || ''
       for (const line of lines) if (this.proc === proc) opts.onLine!(line.trim())
     })
-    proc.on('error', err => console.warn(`[TaskbarDocker] ${this.name} process error:`, err))
-    proc.on('exit', () => {
+    // 실행 자체가 실패하면 exit 없이 error만 오므로 둘을 같게 다룬다(죽은 프로세스를 살아 있는 것으로 기억하지 않게).
+    const ended = (why: unknown) => {
       if (this.proc !== proc) return
-      console.warn(`[TaskbarDocker] ${this.name} exited unexpectedly`)
+      console.warn(`[TaskbarDocker] ${this.name} ended unexpectedly:`, why)
       this.proc = null
       this.key = ''
       opts.onExit?.()
       if (opts.restartMs === undefined || this.proc) return
       this.retry = setTimeout(() => { if (!this.proc && opts.keepAlive?.() !== false) this.start(args, opts) }, opts.restartMs)
-    })
+    }
+    proc.on('error', ended)
+    proc.on('exit', code => ended(`exit ${code}`))
   }
 
   stop(): void {
@@ -174,12 +175,8 @@ class HelperDaemon {
 
 export interface DockResult {
   success: boolean
-  taskbarHwnd?: string
-  widgetHwnd?: string
-  clientRect?: { x: number; y: number; width: number; height: number }
-  screenRect?: { x: number; y: number; width: number; height: number }
-  dpi?: number
-  rawOutput?: string
+  /** 보조 프로그램이 없어 몇 번을 해도 붙일 수 없다. false면 잠깐의 실패(탐색기 재시작·응답 없음)일 수 있다. */
+  unavailable?: boolean
   error?: string
 }
 
@@ -247,7 +244,7 @@ export class TaskbarDocker {
     const exe = this.getDockerPath()
     if (!fs.existsSync(exe)) {
       console.warn('[TaskbarDocker] Docker executable not found:', exe)
-      return { success: false, error: 'Executable not found' }
+      return { success: false, unavailable: true, error: 'Executable not found' }
     }
 
     const hwnd = this.getHwnd(win)
@@ -281,9 +278,6 @@ export class TaskbarDocker {
       if (out.includes('DOCKED_OK')) {
         // DOCKED_OK taskbar:0x... widget:0x... client:x,y,w,h screen:x,y,w,h dpi:...
         const taskbarMatch = out.match(/taskbar:(0x[0-9a-fA-F]+)/)
-        const widgetMatch = out.match(/widget:(0x[0-9a-fA-F]+)/)
-        const clientMatch = out.match(/client:([-\d]+),([-\d]+),([-\d]+),([-\d]+)/)
-        const screenMatch = out.match(/screen:([-\d]+),([-\d]+),([-\d]+),([-\d]+)/)
         const dpiMatch = out.match(/dpi:(\d+)/)
 
         if (taskbarMatch) {
@@ -300,31 +294,13 @@ export class TaskbarDocker {
           return this.dockWindow(win, config, width, height, inset, false)
         }
 
-        return {
-          success: true,
-          taskbarHwnd: taskbarMatch?.[1],
-          widgetHwnd: widgetMatch?.[1] || hwnd,
-          clientRect: clientMatch ? {
-            x: parseInt(clientMatch[1], 10),
-            y: parseInt(clientMatch[2], 10),
-            width: parseInt(clientMatch[3], 10),
-            height: parseInt(clientMatch[4], 10)
-          } : undefined,
-          screenRect: screenMatch ? {
-            x: parseInt(screenMatch[1], 10),
-            y: parseInt(screenMatch[2], 10),
-            width: parseInt(screenMatch[3], 10),
-            height: parseInt(screenMatch[4], 10)
-          } : undefined,
-          dpi: dpiMatch ? parseInt(dpiMatch[1], 10) : undefined,
-          rawOutput: out
-        }
+        return { success: true }
       }
 
-      return { success: false, error: out, rawOutput: out }
+      return { success: false, error: out }
     } catch (err: any) {
       console.error('[TaskbarDocker] Dock execution failed:', err)
-      return { success: false, error: err.message, rawOutput: err.stdout }
+      return { success: false, error: err.message }
     }
   }
 
@@ -386,12 +362,13 @@ export class TaskbarDocker {
    * 도킹 모드 전용 상주 워처: 단일 TaskbarDock.exe watch 프로세스가 클릭과 도킹 유실을 stdout으로 통지
    * (주기적 프로세스 생성은 Windows AppStarting 커서를 유발하므로 금지). 같은 위젯·작업표시줄로 다시 붙이면(크기 변경 등) 살아 있는 워처를 그대로 쓴다.
    */
-  public static startDockWatcher(win: BrowserWindow, onClick: () => void, onDockLost: () => void, onDrag?: () => void): void {
+  public static startDockWatcher(win: BrowserWindow, onClick: () => void, onDockLost: () => void, onDrag?: () => void, onTheme?: (light: boolean) => void): void {
     if (!win || win.isDestroyed() || !this.lastTaskbarHwnd) return this.stopDockWatcher()
     this.dockWatch.start(['watch', this.getHwnd(win), this.lastTaskbarHwnd], {
       onLine: msg => {
         if (msg === 'CLICK') onClick()
         else if (msg === 'DRAG_START') onDrag?.()
+        else if (msg.startsWith('TASKBAR_')) onTheme?.(msg === 'TASKBAR_LIGHT')
         else if (msg === 'DOCK_LOST') {
           console.warn('[TaskbarDocker] Dock lost. Triggering re-dock repair...')
           this.dockWatch.stop()
@@ -403,14 +380,24 @@ export class TaskbarDocker {
     })
   }
 
+  /** 작업 표시줄이 밝은 색인지. 앱 테마와 따로 정해지므로 독의 글씨색은 이것을 따른다. 알 수 없으면 null. */
+  public static async taskbarLight(): Promise<boolean | null> {
+    if (process.platform !== 'win32' || !fs.existsSync(this.getDockerPath())) return null
+    const { out } = await this.helper.run(['taskbartheme'])
+    return out.includes('TASKBAR_LIGHT') ? true : out.includes('TASKBAR_DARK') ? false : null
+  }
+
   public static stopDockWatcher(): void { this.dockWatch.stop() }
 
-  /** 마우스 버튼을 놓을 때까지 포인터 좌표(DIP)를 보낸다. 반환값의 stop()은 이후 좌표를 무시한다. */
-  public static watchPointer(onMove: (p: { x: number; y: number }) => void, onEnd: (p?: { x: number; y: number }) => void): { stop(): void } | null {
+  /**
+   * 마우스 버튼을 놓을 때까지 포인터 좌표(DIP)를 보낸다. 반환값의 stop()은 이후 좌표를 무시한다.
+   * 보조 프로그램이 없거나 죽어 지켜볼 수 없으면 onFail을 부른다('놓음'이 아니다. 렌더러가 좌표를 보내는 끌기는 계속할 수 있다).
+   */
+  public static watchPointer(onMove: (p: { x: number; y: number }) => void, onEnd: (p?: { x: number; y: number }) => void, onFail: () => void): { stop(): void } | null {
     // Windows 전용 보조 프로그램이다. 다른 OS에서는 렌더러가 보내는 좌표·놓음만으로 끌기를 하므로 아무것도 하지 않는다
     // (예전에는 여기서 바로 onEnd를 불러, Ubuntu에서 창을 잡자마자 끌기가 끝나 버렸다).
     if (process.platform !== 'win32') return null
-    if (!fs.existsSync(this.getDockerPath())) { onEnd(); return null }
+    if (!fs.existsSync(this.getDockerPath())) { onFail(); return null }
     let ended = false
     const finish = (p?: { x: number; y: number }) => { if (!ended) { ended = true; onEnd(p) } }
     void this.helper.run(['pointerwatch'], line => {
@@ -419,7 +406,7 @@ export class TaskbarDocker {
       const p = screen.screenToDipPoint({ x: Number(m[2]), y: Number(m[3]) })
       if (m[1] === 'END') finish(p)
       else onMove(p)
-    }).then(() => finish())
+    }).then(r => { if (r.code === 0) finish(); else if (!ended) { ended = true; onFail() } })
     return { stop: () => { ended = true } }
   }
 
@@ -486,37 +473,4 @@ export class TaskbarDocker {
   }
 
   public static stopFullscreenWatcher(): void { this.fsWatch.stop() }
-
-  /**
-   * 화면 및 작업표시줄 기준 절대 좌표 계산 (플로팅 모드용)
-   */
-  public static calculatePosition(
-    config: WidgetConfig,
-    width: number,
-    height: number
-  ): { x: number; y: number } {
-    return calculateWidgetPosition(config, width, height)
-  }
-
-  /**
-   * 위젯 위치 및 크기 즉각 적용 (플로팅 모드 전용)
-   */
-  public static applyBounds(
-    win: BrowserWindow,
-    config: WidgetConfig,
-    width: number,
-    height: number
-  ): void {
-    if (!win || win.isDestroyed()) return
-    // [중요] docked 모드에서는 Electron setBounds가 native docked HWND를 이동하거나 resize하지 못하도록 차단
-    if (config.placementMode !== 'floating') return
-
-    const { x, y } = this.calculatePosition(config, width, height)
-    win.setBounds({
-      x: Math.round(x),
-      y: Math.round(y),
-      width: Math.round(width),
-      height: Math.round(height)
-    })
-  }
 }

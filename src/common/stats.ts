@@ -1,6 +1,7 @@
 import type { HistoryPoint } from './types.js'
 import type { HistoryStore } from './history.js'
 import { getLang, tr } from './i18n.js'
+import { dayKey } from './time-utils.js'
 
 /**
  * 사용량 통계. 단위는 모두 '주간 한도의 %'다(하루에 주간 한도를 15% 썼다, 한 주에 80% 썼다).
@@ -12,8 +13,6 @@ export const DAILY_KEEP_DAYS = 366
 export type Period = 'day' | 'week' | 'month'
 export const PERIOD_COUNT: Record<Period, number> = { day: 30, week: 12, month: 12 }
 
-const pad = (n: number) => String(n).padStart(2, '0')
-export const dayKey = (t: number) => { const d = new Date(t); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}` }
 const round1 = (n: number) => Math.round(n * 10) / 10
 
 /** 앞뒤 표본 사이에 쓴 주간 한도 %. 값이 없거나 남은 양이 그대로·늘었으면(리셋) 0. */
@@ -76,7 +75,7 @@ export function buckets(days: Record<string, number> | undefined, period: Period
     let total = 0
     for (const [k, v] of Object.entries(days || {})) if (k >= from && k < to) total += v
     const md = `${s.getMonth() + 1}/${s.getDate()}`
-    const end = new Date(e.getTime() - 86400e3)
+    const end = shift('day', e, -1) // 24시간을 빼면 서머타임이 바뀌는 주에 하루가 어긋난다
     out.push({
       start: s.getTime(),
       label: period === 'month' ? tr('{m}월', { m: monthName(s) }) : md,

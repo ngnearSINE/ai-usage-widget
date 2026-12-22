@@ -1,13 +1,16 @@
+import { DEFAULT_ACCENT } from '../common/bar-color.js'
+import { SHORTCUT_DEFAULTS } from '../common/shortcuts.js'
 import fs from 'node:fs'
 import path from 'node:path'
-import { app } from 'electron'
 import type { AccountConfig, WidgetConfig } from '../common/types.js'
 import type { DetectedApp } from './local-app-detector.js'
 import { GrokCliClient } from './grok-cli-client.js'
 import { mergeClaudeAccounts } from './claude-account-migration.js'
 import { moveAccountBefore } from '../common/widget-layout.js'
-import { syncClaudeOrgAccounts, type ClaudeOrgSeen } from '../common/claude-org-sync.js'
+import { DEFAULT_CRIT_PERCENT, DEFAULT_WARN_PERCENT } from '../common/usage-model.js'
+import { syncClaudeOrgAccounts, type ClaudeOrgSeen, type UnresolvedCli } from '../common/claude-org-sync.js'
 import { syncIdentityAccounts, type FoundIdentity } from '../common/profile-account-sync.js'
+import { writeFileAtomic } from './file-write.js'
 
 const DEFAULT_CONFIG: WidgetConfig = {
   theme: '1a',
@@ -23,12 +26,11 @@ const DEFAULT_CONFIG: WidgetConfig = {
   placementMode: 'floating',
   alwaysOnTop: true,
   openAtLogin: true,
-  doubleClickToOpenPopup: false,
   uiVersion: 5,
-  appearance: 'dark',
+  appearance: 'light',
   barStyle: 'silk',
   motion: 'subtle',
-  accentColor: '#8cbbff',
+  accentColor: DEFAULT_ACCENT,
   fontScale: 100,
   cardGap: 6,
   hideDisconnected: true,
@@ -38,8 +40,8 @@ const DEFAULT_CONFIG: WidgetConfig = {
   useAcrylic: true,
   design: 'rich',
   valueSource: {},
-  warnPercent: 20,
-  critPercent: 10,
+  warnPercent: DEFAULT_WARN_PERCENT,
+  critPercent: DEFAULT_CRIT_PERCENT,
   showPace: true,
   sortLowFirst: false,
   notifyEnabled: true,
@@ -52,7 +54,7 @@ const DEFAULT_CONFIG: WidgetConfig = {
   clickThrough: false,
   hideOnFullscreen: false,
   locateOnTrayDoubleClick: true,
-  shortcuts: { toggle: 'Ctrl+Alt+U', lock: 'Ctrl+Alt+L', cycle: 'Ctrl+Alt+D' },
+  shortcuts: { ...SHORTCUT_DEFAULTS },
   rememberPerMonitor: true,
   layoutsByMonitor: {},
   webEnabled: false,
@@ -100,20 +102,17 @@ function keepCorruptCopy(file: string) {
   try { if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.corrupt`) } catch {}
 }
 
+const CONFIG_SAVE_MS = 200
+
 export class AccountStore {
+  private configTimer: ReturnType<typeof setTimeout> | undefined
   private configPath: string
   private accountsPath: string
   private config: WidgetConfig
   private accounts: AccountConfig[]
 
-  constructor() {
-    let baseDir: string
-    try {
-      baseDir = app ? app.getPath('userData') : path.join(process.cwd(), '.data')
-    } catch {
-      baseDir = path.join(process.cwd(), '.data')
-    }
-
+  /** baseDir: 설정·계정 파일을 두는 폴더(앱에서는 사용자 데이터 폴더). */
+  constructor(baseDir: string) {
     if (!fs.existsSync(baseDir)) {
       fs.mkdirSync(baseDir, { recursive: true })
     }
@@ -129,7 +128,7 @@ export class AccountStore {
       if (GrokCliClient.isInstalled() && !this.accounts.some(a => a.provider === 'xai')) {
         this.saveAccounts([...this.accounts, structuredClone(DEFAULT_ACCOUNTS.find(a => a.id === 'local-grok')!)])
       }
-      this.saveConfig({ ...this.config, grokOffered: true })
+      this.patchConfig({ grokOffered: true })
     }
   }
 
@@ -139,7 +138,8 @@ export class AccountStore {
         const raw = fs.readFileSync(this.configPath, 'utf-8')
         const saved = JSON.parse(raw)
         // 자유 창 도입 시 한 번만 새 기본 배치를 적용하고 기존 외형·계정 설정은 보존한다.
-        const config = { ...DEFAULT_CONFIG, ...saved }
+        // 테마를 고른 적 없는 예전 설정은 어둡게 쓰던 것이라 그대로 둔다(새로 설치하면 밝게 시작).
+        const config = { ...DEFAULT_CONFIG, appearance: 'dark', ...saved }
         if (!saved.uiVersion || saved.uiVersion < 2) {
           config.placementMode = 'floating'
         }
@@ -160,6 +160,7 @@ export class AccountStore {
         }
         delete (config as any).backgroundEffect
         delete (config as any).alphaPercent
+        delete (config as any).doubleClickToOpenPopup
         config.uiVersion = DEFAULT_CONFIG.uiVersion
         return config
       }
@@ -175,9 +176,10 @@ export class AccountStore {
       if (fs.existsSync(this.accountsPath)) {
         const raw = fs.readFileSync(this.accountsPath, 'utf-8')
         const parsed = JSON.parse(raw)
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          // 제거된 Google 로그인 기능이 남긴 계정(리프레시 토큰 포함)을 디스크에서 삭제
-          const kept = parsed.filter((a: { provider?: string; tokens?: unknown }) => a.provider !== 'google' && !a.tokens)
+        if (Array.isArray(parsed)) {
+          if (!parsed.length) return [] // 사용자가 모두 지운 상태. 기본 카드를 되살리지 않는다
+          // 제거된 Google 로그인 기능이 남긴 계정(리프레시 토큰을 함께 저장하던 것)을 디스크에서 삭제. Gemini CLI 카드(google, 토큰 없음)는 남긴다.
+          const kept = parsed.filter((a: { tokens?: unknown }) => !a.tokens)
           const merged = mergeClaudeAccounts(kept)
           if (kept.length !== parsed.length || merged !== kept) {
             this.atomicWriteFileSync(this.accountsPath, JSON.stringify(merged, null, 2))
@@ -193,28 +195,35 @@ export class AccountStore {
   }
 
   private atomicWriteFileSync(filePath: string, content: string): void {
-    const tmpPath = `${filePath}.${Date.now()}.tmp`
     try {
-      fs.writeFileSync(tmpPath, content, 'utf-8')
-      // Dropbox·백신이 대상 파일을 잠깐 잡고 있으면 바꾸기가 실패한다(EPERM/EBUSY). 잠시 뒤 몇 번 더 시도한다.
-      for (let i = 0; ; i++) {
-        try { fs.renameSync(tmpPath, filePath); break }
-        catch (e) { if (i >= 4) throw e; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25) }
-      }
-    } catch (err) {
+      writeFileAtomic(filePath, content)
+    } catch {
+      // 바꿔치기가 끝내 안 되면 설정을 잃지 않도록 직접 쓴다.
       try {
         fs.writeFileSync(filePath, content, 'utf-8')
       } catch (fallbackErr) {
         console.error(`[AccountStore] Failed to write file ${filePath}:`, fallbackErr)
       }
-      try {
-        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath)
-      } catch {}
     }
   }
 
+  /**
+   * 설정을 바꾼다. 메모리에는 바로, 파일에는 잠깐 모았다 한 번 쓴다(크기 조절 한 번에 네댓 번씩 쓰던 것을 하나로).
+   * 앱을 끝내거나 Windows가 꺼질 때는 flush()로 바로 쓴다.
+   */
   public saveConfig(config: WidgetConfig): void {
     this.config = { ...config }
+    this.configTimer ??= setTimeout(() => this.flush(), CONFIG_SAVE_MS)
+  }
+
+  /** 지금 설정에 바뀐 값만 덮는다. 읽어 둔 옛 설정을 통째로 저장해 그사이 바뀐 값을 지우는 일을 막는다. */
+  public patchConfig(patch: Partial<WidgetConfig>): void { this.saveConfig({ ...this.config, ...patch }) }
+
+  /** 미뤄 둔 설정 저장을 바로 한다. */
+  public flush(): void {
+    if (!this.configTimer) return
+    clearTimeout(this.configTimer)
+    this.configTimer = undefined
     this.atomicWriteFileSync(this.configPath, JSON.stringify(this.config, null, 2))
   }
 
@@ -261,11 +270,25 @@ export class AccountStore {
     this.accounts = createDefaultAccounts()
     this.saveAccounts(this.accounts)
     // 기본으로 되돌리면 지웠던 Claude 조직·Cursor 사용자 카드도 다시 찾아 넣는다.
-    this.saveConfig({ ...this.config, claudeOrgsSeen: [], cursorUsersSeen: [] })
+    this.patchConfig({ claudeOrgsSeen: [], cursorUsersSeen: [] })
   }
 
+  private removed: { account: AccountConfig; index: number } | null = null
+
   public removeAccount(id: string): void {
+    const index = this.accounts.findIndex(a => a.id === id)
+    if (index < 0) return
+    this.removed = { account: this.accounts[index], index }
     this.accounts = this.accounts.filter(a => a.id !== id)
+    this.saveAccounts(this.accounts)
+  }
+
+  /** 방금 뺀 카드를 이름·색·표시 설정까지 그대로 제자리에 되돌린다. */
+  public undoRemove(id: string): void {
+    const last = this.removed
+    if (last?.account.id !== id || this.accounts.some(a => a.id === id)) return
+    this.removed = null
+    this.accounts = [...this.accounts.slice(0, last.index), last.account, ...this.accounts.slice(last.index)]
     this.saveAccounts(this.accounts)
   }
 
@@ -300,11 +323,11 @@ export class AccountStore {
   }
 
   /** 발견된 Claude 조직을 계정 목록에 맞춘다(규칙은 syncClaudeOrgAccounts). 바뀌었으면 true. */
-  public syncClaudeOrgs(orgs: ClaudeOrgSeen[], cliExpired = false): boolean {
-    const r = syncClaudeOrgAccounts(this.accounts, this.config.claudeOrgsSeen || [], orgs, cliExpired)
+  public syncClaudeOrgs(orgs: ClaudeOrgSeen[], unresolvedCli: UnresolvedCli = null): boolean {
+    const r = syncClaudeOrgAccounts(this.accounts, this.config.claudeOrgsSeen || [], orgs, unresolvedCli)
     if (!r.changed) return false
     this.saveAccounts(r.accounts)
-    this.saveConfig({ ...this.config, claudeOrgsSeen: r.seen })
+    this.patchConfig({ claudeOrgsSeen: r.seen })
     return true
   }
 
@@ -312,7 +335,7 @@ export class AccountStore {
   public forgetSeen(field: 'claudeOrgsSeen' | 'cursorUsersSeen', keys: string[]): void {
     if (!keys.length) return
     const drop = new Set(keys)
-    this.saveConfig({ ...this.config, [field]: (this.config[field] || []).filter(o => !drop.has(o)) })
+    this.patchConfig({ [field]: (this.config[field] || []).filter(o => !drop.has(o)) })
   }
 
   /** 앱 프로필 폴더에서 찾은 Cursor 사용자를 계정 목록에 맞춘다(규칙은 syncIdentityAccounts). 바뀌었으면 true. */
@@ -320,7 +343,7 @@ export class AccountStore {
     const r = syncIdentityAccounts(this.accounts, this.config.cursorUsersSeen || [], found, { provider: 'cursor', field: 'cursorUser', idPrefix: 'cursor' })
     if (!r.changed) return false
     this.saveAccounts(r.accounts)
-    this.saveConfig({ ...this.config, cursorUsersSeen: r.seen })
+    this.patchConfig({ cursorUsersSeen: r.seen })
     return true
   }
 

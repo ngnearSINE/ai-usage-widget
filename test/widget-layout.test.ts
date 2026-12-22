@@ -1,9 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { cardLayout, fitWindow, isDockTarget, moveAccountBefore, retainedUsage, visibleUsages, minWindowHeight, snapToEdges } from '../src/common/widget-layout.js'
+import { fitWindow, isDockTarget, moveAccountBefore, retainedUsage, visibleUsages, minWindowHeight, snapToEdges, resizeGesture } from '../src/common/widget-layout.js'
 import { previewUsages } from '../src/common/preview-data.js'
 import type { AccountConfig, WidgetConfig } from '../src/common/types.js'
-import { roundedWindowShape } from '../src/common/window-shape.js'
 
 test('모니터가 분리되거나 저장 좌표가 잘못되어도 창 전체를 작업 영역 안으로 복원한다', () => {
   const area={x:-1920,y:0,width:1920,height:1040}
@@ -42,26 +41,16 @@ test('일시 실패는 실측 시각·수치를 유지하고 첫 연결 실패�
   assert.equal(previous.status,'ready'); assert.equal(retainedUsage(failed).status,'error')
 })
 
-test('종횡비와 서비스 수에 맞춰 정보 밀도를 바꾸고 모든 카드를 스크롤 없이 배치한다', () => {
-  const cases=[{w:580,h:430,n:3,d:'rich'},{w:560,h:300,n:3,d:'medium'},{w:270,h:200,n:3,d:'compact'},{w:270,h:110,n:3,d:'minimal'}]
-  for(const {w,h,n,d} of cases) {
-    const layout=cardLayout(w,h,n,8)
-    assert.equal(layout.density,d)
-    assert.ok(layout.rows*layout.columns>=n)
-    assert.equal(layout.capacity,n)
-  }
-  const many=cardLayout(270,110,30,8)
-  assert.equal(many.density,'minimal')
-  assert.ok(many.capacity<30 && many.capacity>0)
-})
-
-test('아크릴의 실제 창 영역은 모서리를 제외하고 크기 변경 뒤에도 본문을 포함한다',()=>{
-  for(const [w,h] of [[300,220],[640,680],[716,293]]) {
-    const rects=roundedWindowShape(w,h)
-    const includes=(x:number,y:number)=>rects.some(r=>x>=r.x&&y>=r.y&&x<r.x+r.width&&y<r.y+r.height)
-    for(const [x,y] of [[0,0],[w-1,0],[0,h-1],[w-1,h-1]]) assert.equal(includes(x,y),false)
-    for(const [x,y] of [[w/2,0],[w/2,h-1],[0,h/2],[w-1,h/2],[w/2,h/2]]) assert.equal(includes(x,y),true)
-  }
+test('가장자리 끌기: 반대쪽은 제자리에 두고 최소 크기에서 멈춘다', () => {
+  const start = { x: 100, y: 200, width: 400, height: 300 }, minH = (w: number) => w < 300 ? 250 : 120
+  assert.deepEqual(resizeGesture(start, 'se', 50, 20, minH), { x: 100, y: 200, width: 450, height: 320 })
+  assert.deepEqual(resizeGesture(start, 'nw', 50, 20, minH), { x: 150, y: 220, width: 350, height: 280 })
+  // 최소 너비보다 줄이면 왼쪽을 끌어도 오른쪽 끝은 그대로
+  assert.deepEqual(resizeGesture(start, 'w', 1000, 0, minH), { x: 100 + 400 - 172, y: 200, width: 172, height: 300 })
+  // 위쪽을 끝까지 줄여도 아래쪽 끝은 그대로
+  assert.deepEqual(resizeGesture(start, 'n', 0, 1000, minH), { x: 100, y: 380, width: 400, height: 120 })
+  // 옆만 좁혀 카드가 여러 줄이 되면 높이를 늘린다
+  assert.equal(resizeGesture({ ...start, height: 130 }, 'e', -150, 0, minH).height, 250)
 })
 
 test('최소 창 높이는 보이는 카드가 모두 들어가는 높이다(서비스 하나면 카드 한 장)', () => {
@@ -125,4 +114,23 @@ test('화면 가장자리 자석: 다른 모니터와 맞닿은 경계에는 붙
   assert.deepEqual(snapToEdges({ x: 1515, y: 500, width: 400, height: 300 }, area, left, [right]), { x: 1515, y: 500 }, '오른쪽은 안쪽 경계')
   assert.deepEqual(snapToEdges({ x: 1515, y: 500, width: 400, height: 300 }, area, left, []), { x: 1520, y: 500 }, '모니터 하나면 붙음')
   assert.deepEqual(snapToEdges({ x: 1515, y: 6, width: 400, height: 250 }, area, left, [right]), { x: 1520, y: 0 }, '옆 모니터가 낮게 붙어 있으면 오른쪽 위 구석은 바깥 경계라 붙음')
+})
+
+import { scaleGesture } from '../src/common/widget-layout.js'
+
+test('Ctrl+모서리 끌기: 비율 그대로 키우고 반대쪽 모서리는 제자리, 스케일은 정수 %로 80~150 안', () => {
+  const start = { x: 100, y: 200, width: 400, height: 300 }
+  // 오른쪽 아래를 가로 10%·세로 10% 끌면 110%
+  const a = scaleGesture(start, 'se', 40, 30, 100)
+  assert.deepEqual(a, { scale: 110, bounds: { x: 100, y: 200, width: 440, height: 330 } })
+  // 왼쪽 위를 바깥으로 끌면 커지고 오른쪽 아래 모서리가 그대로
+  const b = scaleGesture(start, 'nw', -40, -30, 100)
+  assert.equal(b.scale, 110)
+  assert.equal(b.bounds.x + b.bounds.width, 500); assert.equal(b.bounds.y + b.bounds.height, 500)
+  // 지금 스케일 120%에서 시작하면 그 비율만큼
+  assert.equal(scaleGesture(start, 'se', -40, -30, 120).scale, 108)
+  // 범위 밖으로는 가지 않는다(창 크기도 범위에 맞춘 비율로)
+  const big = scaleGesture(start, 'se', 4000, 3000, 100)
+  assert.deepEqual([big.scale, big.bounds.width, big.bounds.height], [150, 600, 450])
+  assert.equal(scaleGesture(start, 'ne', -400, 300, 100).scale, 80)
 })

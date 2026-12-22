@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { isInvalidGrant, RefreshTracker, refreshDecision, setRefreshEnabled, writeJsonAtomic, type RefreshResult } from './token-refresh.js'
+import { flushLoginFile, isInvalidGrant, RefreshTracker, refreshDecision, saveLoginFile, setRefreshEnabled, type RefreshResult } from './token-refresh.js'
 
 /**
  * Claude Code CLI 토큰을 만료된 뒤에만 대신 갱신한다(공통 규칙은 token-refresh).
@@ -17,6 +17,16 @@ export { refreshDecision, REFRESH_GRACE_MS, RETRY_AFTER_FAIL_MS, type RefreshDec
 export interface CliOauth { accessToken?: string; refreshToken?: string; expiresAt?: number; refreshTokenExpiresAt?: number; scopes?: string[] }
 
 export const cliConfigDir = () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')
+
+/** 로그인 폴더의 CLI 로그인 정보(없거나 읽지 못하면 null). 토큰을 읽는 곳은 모두 이것을 쓴다. */
+export function readCliOauth(dir = cliConfigDir()): (CliOauth & { subscriptionType?: string }) | null {
+  try {
+    const o = JSON.parse(fs.readFileSync(path.join(dir, '.credentials.json'), 'utf8'))?.claudeAiOauth
+    return typeof o?.accessToken === 'string' && o.accessToken ? o : null
+  } catch { return null }
+}
+/** 만료 시각이 지났는지(만료 시각을 모르면 아직 쓸 수 있는 것으로 본다). */
+export const cliOauthExpired = (o: CliOauth, now = Date.now()) => typeof o.expiresAt === 'number' && o.expiresAt <= now
 
 /** 실제 사용자 데이터로 도는 앱에서만 켠다(Claude·Grok 대신 갱신 모두). */
 export const setCliRefreshEnabled = setRefreshEnabled
@@ -46,12 +56,14 @@ export function refreshCliTokenIfExpired(dir = cliConfigDir()): Promise<RefreshR
 async function run(dir: string): Promise<RefreshResult> {
   const file = path.join(dir, '.credentials.json'), lock = path.join(dir, '.oauth_refresh.lock')
   let raw: any
+  await flushLoginFile(file).catch(() => {})
   try { raw = JSON.parse(fs.readFileSync(file, 'utf8')) } catch { return 'none' }
   const first = tracker.decided(dir, refreshDecision(raw?.claudeAiOauth, Date.now(), tracker.failedAt(dir)))
   if (first !== 'refresh') return first
   if (!takeLock(lock)) return 'wait' // CLI가 지금 갱신 중
   try {
     // 잠금을 잡은 뒤 다시 읽는다(그사이 CLI가 갱신했을 수 있다).
+    const base = fs.statSync(file).mtimeMs
     raw = JSON.parse(fs.readFileSync(file, 'utf8'))
     const o: CliOauth = raw?.claudeAiOauth
     const again = refreshDecision(o, Date.now(), tracker.failedAt(dir))
@@ -73,8 +85,7 @@ async function run(dir: string): Promise<RefreshResult> {
       ...(typeof j.scope === 'string' ? { scopes: j.scope.split(' ').filter(Boolean) } : {}),
     }
     // 다른 항목(MCP 로그인 등)은 그대로 둔다.
-    writeJsonAtomic(file, { ...raw, claudeAiOauth: next })
-    return tracker.ok(dir)
+    return await saveLoginFile(file, { ...raw, claudeAiOauth: next }, base) ? tracker.ok(dir) : 'wait'
   } catch {
     return tracker.fail(dir)
   } finally {

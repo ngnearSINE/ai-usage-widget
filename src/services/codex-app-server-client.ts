@@ -3,11 +3,15 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import readline from 'node:readline'
-import { app } from 'electron'
-import { formatCountdown } from '../common/time-utils.js'
-import type { AccountConfig, AccountUsage, ModelQuotaDetail } from '../common/types.js'
-import { findExecutable } from './platform-paths.js'
+import type { AccountConfig, AccountUsage } from '../common/types.js'
+import { codexHome, findExecutable } from './platform-paths.js'
 import { msg } from '../common/i18n.js'
+import { codexQuotas } from './codex-limits.js'
+import { CODEX_CLI_BRAND } from './usage-quota.js'
+
+export const CODEX_NOT_LOGGED_IN = msg('Codex에 로그인되어 있지 않습니다.')
+/** app-server가 제때 답하지 않음. 프로세스는 살아 있어도 멈춘 것이므로 연결을 버리고 다음 조회 때 새로 띄운다. */
+class CodexTimeout extends Error { constructor() { super(msg('Codex가 제때 답하지 않았어요')) } }
 
 interface PendingRequest {
   resolve: (value: any) => void
@@ -140,6 +144,8 @@ class CodexAppServerConn {
           this.close()
           return reject(new Error(msg('Codex app-server stdio 파이프 열기 실패')))
         }
+        // 막 끝난 프로세스에 쓰면 EPIPE가 이벤트로 온다. 받지 않으면 앱 전체의 오류 창이 뜬다(실패는 시간 초과·exit가 처리한다).
+        child.stdin!.on('error', () => {})
 
         this.rl = readline.createInterface({
           input: this.childProcess.stdout,
@@ -167,7 +173,6 @@ class CodexAppServerConn {
         // 앱 종료 시 프로세스 확실한 정리(다시 띄울 때마다 쌓이지 않게 한 번만 건다)
         if (!CodexAppServerConn.quitHooked) {
           CodexAppServerConn.quitHooked = true
-          app?.once('before-quit', () => CodexAppServerClient.close())
           process.once('exit', () => CodexAppServerClient.close())
         }
 
@@ -240,7 +245,7 @@ class CodexAppServerConn {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingRequests.delete(id)
-        reject(new Error(`Codex app-server request '${method}' timed out (${timeoutMs}ms)`))
+        reject(new CodexTimeout())
       }, timeoutMs)
 
       this.pendingRequests.set(id, { resolve, reject, timer })
@@ -265,6 +270,7 @@ class CodexAppServerConn {
 
   public close(): void {
     this.isInitialized = false
+    this.cachedUsage = undefined
     for (const [, req] of this.pendingRequests) {
       clearTimeout(req.timer)
       req.reject(new Error('Codex app-server closed'))
@@ -289,20 +295,37 @@ class CodexAppServerConn {
   /**
    * codex app-server를 통해 공식 실시간 사용량 조회
    */
-  public async fetchUsage(account: AccountConfig): Promise<AccountUsage | null> {
+  public async fetchUsage(account: AccountConfig): Promise<AccountUsage> {
     const now = Date.now()
     // 10초 캐시
     if (this.cachedUsage && (now - this.lastFetchTime < 10000)) {
       return { ...this.cachedUsage, id: account.id, name: account.name }
     }
 
+    // 다른 계정으로 다시 로그인했으면(auth.json이 바뀜) 옛 로그인으로 떠 있는 프로세스를 버린다.
+    const login = this.loginStamp()
+    if (this.lastLogin !== null && login !== this.lastLogin) this.close()
+    this.lastLogin = login
+
+    try { return await this.query(account, now) }
+    catch (err) { if (err instanceof CodexTimeout) this.close(); throw err }
+    // 조회하는 동안 app-server가 토큰을 갱신해 다시 쓴 것은 '다시 로그인'이 아니다.
+    finally { this.lastLogin = this.loginStamp() }
+  }
+
+  private lastLogin: string | null = null
+  private loginStamp() {
+    try { return String(fs.statSync(path.join(this.home || codexHome(), 'auth.json')).mtimeMs) } catch { return '' }
+  }
+
+  private async query(account: AccountConfig, now: number): Promise<AccountUsage> {
     await this.ensureConnected()
 
     // 1. 계정 정보 확인
     const accountRes = await this.sendRequest('account/read', { refreshToken: false }, 3500)
     const accountInfo = accountRes?.account
     if (!accountInfo) {
-      throw new Error(msg('Codex에 로그인되어 있지 않습니다.'))
+      throw new Error(CODEX_NOT_LOGGED_IN)
     }
 
     const email = accountInfo.email || ''
@@ -313,132 +336,21 @@ class CodexAppServerConn {
     const limitsRes = await this.sendRequest('account/rateLimits/read', {}, 3500)
     const rateLimits = limitsRes?.rateLimits || (limitsRes?.rateLimitsByLimitId && Object.values(limitsRes.rateLimitsByLimitId)[0])
 
-    if (!rateLimits) {
-      throw new Error(msg('Codex 레이트리밋 정보가 비어 있습니다.'))
-    }
-
-    const primaryLimit = rateLimits.primary
-    const secondaryLimit = rateLimits.secondary
-
-    const primaryWindowMins = Number(primaryLimit?.windowDurationMins) || 0
-
-    // 5시간 세션 쿼터 없이 1주일(주간) 쿼터만 오는 경우. 요금제 이름이 아니라 실제 창 길이로 판단한다
-    // (Pro라도 5시간 창이 오면 보여 준다).
-    const isWeeklyOnly = (!primaryLimit && !!secondaryLimit) || (primaryWindowMins >= 1440)
-
-    const models: ModelQuotaDetail[] = []
-
-    let sessionLeft = 100
-    let sessionUsed = 0
-    let sessionResetIso: string | undefined
-    let sessionCountdown = '--'
-
-    let weeklyLeft = 100
-    let weeklyUsed = 0
-    let weeklyResetIso: string | undefined
-    let weeklyCountdown = '--'
-
-    if (isWeeklyOnly) {
-      // 주간 한도 데이터 소스 선택: primary가 주간(>=1440분)이면 primary 우선, 아니면 secondary
-      const weeklySource = (primaryWindowMins >= 1440 ? primaryLimit : (secondaryLimit || primaryLimit)) || {}
-      weeklyUsed = Math.min(100, Math.max(0, Math.round(Number(weeklySource.usedPercent) || 0)))
-      weeklyLeft = Math.max(0, 100 - weeklyUsed)
-      const weeklyResetSec = Number(weeklySource.resetsAt) || 0
-      weeklyResetIso = weeklyResetSec > 0 ? new Date(weeklyResetSec * 1000).toISOString() : undefined
-      weeklyCountdown = weeklyResetIso ? formatCountdown(weeklyResetIso) : '--'
-
-      // Pro / 주간 단독 모드에서는 primaryQuota도 주간 데이터로 설정
-      sessionUsed = weeklyUsed
-      sessionLeft = weeklyLeft
-      sessionResetIso = weeklyResetIso
-      sessionCountdown = weeklyCountdown
-
-      models.push({
-        modelId: 'codex-weekly',
-        displayName: msg('Codex 주간 한도 (7일)'),
-        quota: {
-          remainingFraction: weeklyLeft / 100,
-          percentLeft: weeklyLeft,
-          percentUsed: weeklyUsed,
-          resetTime: weeklyResetIso,
-          resetCountdown: weeklyCountdown,
-          isExhausted: weeklyLeft <= 1
-        }
-      })
-    } else {
-      // Plus / 기존 5시간 세션 + 7일 주간 한도
-      const pLimit = primaryLimit || {}
-      sessionUsed = Math.min(100, Math.max(0, Math.round(Number(pLimit.usedPercent) || 0)))
-      sessionLeft = Math.max(0, 100 - sessionUsed)
-      const sessionResetSec = Number(pLimit.resetsAt) || 0
-      sessionResetIso = sessionResetSec > 0 ? new Date(sessionResetSec * 1000).toISOString() : undefined
-      sessionCountdown = sessionResetIso ? formatCountdown(sessionResetIso) : '--'
-
-      const sLimit = secondaryLimit || {}
-      weeklyUsed = Math.min(100, Math.max(0, Math.round(Number(sLimit.usedPercent) || 0)))
-      weeklyLeft = Math.max(0, 100 - weeklyUsed)
-      const weeklyResetSec = Number(sLimit.resetsAt) || 0
-      weeklyResetIso = weeklyResetSec > 0 ? new Date(weeklyResetSec * 1000).toISOString() : undefined
-      weeklyCountdown = weeklyResetIso ? formatCountdown(weeklyResetIso) : '--'
-
-      models.push({
-        modelId: 'codex-5h',
-        displayName: msg('Codex 세션 한도 (5시간)'),
-        quota: {
-          remainingFraction: sessionLeft / 100,
-          percentLeft: sessionLeft,
-          percentUsed: sessionUsed,
-          resetTime: sessionResetIso,
-          resetCountdown: sessionCountdown,
-          isExhausted: sessionLeft <= 1
-        }
-      })
-
-      if (secondaryLimit && secondaryLimit.usedPercent !== undefined) {
-        models.push({
-          modelId: 'codex-weekly',
-          displayName: msg('Codex 주간 한도 (7일)'),
-          quota: {
-            remainingFraction: weeklyLeft / 100,
-            percentLeft: weeklyLeft,
-            percentUsed: weeklyUsed,
-            resetTime: weeklyResetIso,
-            resetCountdown: weeklyCountdown,
-            isExhausted: weeklyLeft <= 1
-          }
-        })
-      }
-    }
+    const window = (w: any) => w && { usedPercent: w.usedPercent, minutes: w.windowDurationMins, resetsAtMs: Number(w.resetsAt) * 1000 }
+    const quotas = codexQuotas(window(rateLimits?.primary), window(rateLimits?.secondary))
+    if (!quotas) throw new Error(msg('Codex 레이트리밋 정보가 비어 있습니다.'))
 
     const usage: AccountUsage = {
       id: account.id,
       name: account.name || 'Codex CLI',
       provider: 'codex',
-      iconLetter: 'X',
-      brandColor: '#6366F1',
+      iconLetter: CODEX_CLI_BRAND.letter,
+      brandColor: CODEX_CLI_BRAND.color,
       email,
       tier: msg('{plan} (공식 app-server)', { plan: planName }),
       plan: planName,
       status: 'ready',
-      isWeeklyOnly,
-      primaryQuota: {
-        remainingFraction: sessionLeft / 100,
-        percentLeft: sessionLeft,
-        percentUsed: sessionUsed,
-        resetTime: sessionResetIso,
-        resetCountdown: sessionCountdown,
-        isExhausted: sessionLeft <= 1
-      },
-      // 주간 창이 오지 않았으면 비워 둔다(없는 한도를 '100% 남음'으로 지어내지 않게).
-      weeklyQuota: isWeeklyOnly || secondaryLimit ? {
-        remainingFraction: weeklyLeft / 100,
-        percentLeft: weeklyLeft,
-        percentUsed: weeklyUsed,
-        resetTime: weeklyResetIso,
-        resetCountdown: weeklyCountdown,
-        isExhausted: weeklyLeft <= 1
-      } : undefined,
-      models,
+      ...quotas,
       updatedAt: new Date().toISOString()
     }
 
@@ -460,7 +372,6 @@ class CodexAppServerConn {
   }
 }
 
-/** 로그인 폴더마다 연결 하나. 기본 계정은 빈 문자열(평소 ~/.codex). */
 /** VS Code 확장(openai.chatgpt-*)의 bin 아래 이 OS·CPU용 codex 후보 */
 function codexExtensionBinaries(binDir: string): string[] {
   const arch = process.arch === 'arm64' ? 'aarch64' : 'x86_64'
@@ -469,6 +380,7 @@ function codexExtensionBinaries(binDir: string): string[] {
   return [path.join(binDir, `linux-${arch}`, 'codex')]
 }
 
+/** 로그인 폴더마다 연결 하나. 기본 계정은 빈 문자열(평소 ~/.codex). */
 export class CodexAppServerClient {
   private static conns = new Map<string, CodexAppServerConn>()
   static findCodexExecutable() { return CodexAppServerConn.findCodexExecutable() }
@@ -477,6 +389,10 @@ export class CodexAppServerClient {
     let c = this.conns.get(home)
     if (!c) { c = new CodexAppServerConn(home); this.conns.set(home, c) }
     return c.fetchUsage(account)
+  }
+  /** 지우거나 끈 계정의 프로세스를 정리한다. homes는 지금 조회하는 Codex 계정의 로그인 폴더. */
+  static keepOnly(homes: string[]) {
+    for (const [home, c] of this.conns) if (!homes.includes(home)) { c.close(); this.conns.delete(home) }
   }
   static close() { for (const c of this.conns.values()) c.close() }
 }

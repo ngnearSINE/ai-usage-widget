@@ -139,6 +139,7 @@ export const EN_SERVICES: Record<string, string> = {
   'GitHub CLI 로그인으로 확인': 'Checked via GitHub CLI sign-in',
   'Gemini CLI 로그인 감지됨': 'Gemini CLI sign-in found',
 
+  'Codex가 제때 답하지 않았어요': 'Codex didn’t respond in time',
   '{provider} 실시간 쿼터 조회를 지원하지 않습니다': '{provider} doesn’t support live quota lookup',
 
   // Cursor 프로필

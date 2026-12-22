@@ -1,4 +1,6 @@
-import type { AccountConfig, AccountUsage, WidgetConfig } from './types.js'
+import type { AccountConfig, AccountUsage, AppState, WidgetConfig } from './types.js'
+import { msg } from './i18n.js'
+import { clampNumber } from './numbers.js'
 
 export const DEFAULT_WINDOW_SIZE = { width: 620, height: 540 }
 /** 카드 하나 + 안쪽 여백(6px×2). 서비스가 하나뿐이어도 이 크기까지 줄일 수 있다. */
@@ -24,6 +26,46 @@ export function fitWindow(rect: Rect, area: Rect): Rect {
   const y = Number.isFinite(rect.y) ? rect.y : area.y + (area.height - height) / 2
   return { x: Math.round(Math.max(area.x, Math.min(x, area.x + area.width - width))),
     y: Math.round(Math.max(area.y, Math.min(y, area.y + area.height - height))), width: Math.round(width), height: Math.round(height) }
+}
+
+/** 스케일(창 전체 확대·축소)의 범위(%). 설정 슬라이더와 같다. */
+export const SCALE_RANGE = { min: 80, max: 150 }
+/** 설정의 스케일을 배율로(100% = 1). */
+export const scaleOf = (config?: Pick<WidgetConfig, 'fontScale'>) => clampNumber(config?.fontScale, SCALE_RANGE.min, SCALE_RANGE.max, 100) / 100
+
+/** 숫자키 1~5로 고르는 창 크기의 이름(그릴 때 trText). */
+export const SIZE_NAMES = [msg('아주 작게'), msg('작게'), msg('보통'), msg('크게'), msg('아주 크게')]
+
+/**
+ * Ctrl을 누른 채 모서리를 끌 때: 창을 비율 그대로 키우거나 줄이고, 같은 비율로 스케일을 바꾼다(창 안의 배치는 그대로).
+ * 끈 거리를 가로·세로 비율로 바꿔 평균을 내고, 스케일은 정수 %로 범위 안에 맞춘 뒤 창 크기를 그 비율로 정한다.
+ * 끄는 모서리의 반대쪽 모서리는 제자리에 둔다.
+ */
+export function scaleGesture(start: Rect, corner: 'ne' | 'nw' | 'se' | 'sw', dx: number, dy: number, startScale: number): { scale: number; bounds: Rect } {
+  const sx = corner.includes('e') ? 1 : -1, sy = corner.includes('s') ? 1 : -1
+  const raw = ((start.width + sx * dx) / start.width + (start.height + sy * dy) / start.height) / 2
+  const scale = Math.max(SCALE_RANGE.min, Math.min(SCALE_RANGE.max, Math.round(startScale * raw)))
+  const r = scale / startScale
+  const width = Math.round(start.width * r), height = Math.round(start.height * r)
+  return { scale, bounds: {
+    x: corner.includes('w') ? start.x + start.width - width : start.x,
+    y: corner.includes('n') ? start.y + start.height - height : start.y,
+    width, height } }
+}
+
+/**
+ * 가장자리·모서리(n·s·e·w 조합)를 끌 때의 창 자리. 반대쪽 가장자리는 제자리에 두고, 최소 너비·높이에서 멈춘다.
+ * 최소 높이는 너비에 따라 달라지므로(카드가 몇 줄로 놓이는지) 함수로 받는다. 옆만 끌어도 높이가 모자라면 늘린다.
+ */
+export function resizeGesture(start: Rect, edge: string, dx: number, dy: number, minHeight: (width: number) => number, minWidth = MIN_WINDOW_SIZE.width): Rect {
+  let { x, y, width, height } = start
+  if (edge.includes('e')) width = Math.max(minWidth, start.width + dx)
+  if (edge.includes('w')) { width = Math.max(minWidth, start.width - dx); x = start.x + start.width - width }
+  const minH = minHeight(width)
+  if (edge.includes('s')) height = Math.max(minH, start.height + dy)
+  else if (edge.includes('n')) { height = Math.max(minH, start.height - dy); y = start.y + start.height - height }
+  else height = Math.max(minH, height)
+  return { x: Math.round(x), y: Math.round(y), width: Math.round(width), height: Math.round(height) }
 }
 
 /** 이 거리(px) 안으로 가장자리에 다가가면 붙는다. 더 끌어 이 거리를 넘으면 바로 떨어진다(붙는 기준과 떨어지는 기준이 같아 떨리지 않는다). */
@@ -73,6 +115,12 @@ export function visibleUsages(usages: AccountUsage[], accounts: AccountConfig[],
   })
 }
 
+/** 집중 모드로 보는 카드 하나. 집중 모드가 아니거나 그 계정이 없으면 null. */
+export function focusedUsages(state: Pick<AppState, 'focus' | 'usages'>): AccountUsage[] | null {
+  const u = state.focus ? state.usages.find(x => x.id === state.focus) : undefined
+  return u ? [u] : null
+}
+
 export function moveAccountBefore(accounts: AccountConfig[], id: string, beforeId: string | null): AccountConfig[] {
   const moving = accounts.find(a => a.id === id)
   if (!moving || id === beforeId || (beforeId !== null && !accounts.some(a => a.id === beforeId))) return accounts
@@ -100,30 +148,4 @@ export function retainedUsage(current: AccountUsage, previous?: AccountUsage): A
     return { ...previous, status: 'stale' }
   }
   return current
-}
-
-export type CardDensity = 'rich' | 'medium' | 'compact' | 'minimal'
-export function cardLayout(width: number, height: number, count: number, gap: number, scale = 1) {
-  if (count < 1) return { columns: 1, rows: 1, density: 'rich' as CardDensity, capacity: 1 }
-  const levels: Array<{density: CardDensity; width: number; height: number}> = [
-    { density:'rich',width:225*scale,height:207*scale },
-    { density:'medium',width:180*scale,height:138*scale },
-    { density:'compact',width:125*scale,height:68*scale },
-    { density:'minimal',width:110*scale,height:44*scale },
-  ]
-  for (const level of levels) {
-    let best: {columns:number; rows:number; density:CardDensity; capacity:number; score:number} | undefined
-    for(let cols=1;cols<=Math.min(count,12);cols++) {
-      const rows=Math.ceil(count/cols)
-      const cw=(width-gap*(cols-1))/cols, ch=(height-gap*(rows-1))/rows
-      if(cw<level.width || ch<level.height) continue
-      const score=Math.abs(cw/ch-1.45)+(rows*cols-count)*.4
-      if(!best || score<best.score) best={columns:cols,rows,density:level.density,capacity:count,score}
-    }
-    if(best) return best
-  }
-  // 설정 가능한 서비스 수가 물리적인 공간을 넘으면 페이지로 나눠 스크롤과 잘림을 피한다.
-  const columns=Math.max(1,Math.floor((width+gap)/(110*scale+gap)))
-  const rows=Math.max(1,Math.floor((height+gap)/(44*scale+gap)))
-  return {columns,rows,density:'minimal' as CardDensity,capacity:columns*rows}
 }

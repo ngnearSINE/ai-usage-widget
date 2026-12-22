@@ -29,11 +29,15 @@ export class Updater {
   state: UpdateState
   private timer: ReturnType<typeof setTimeout> | undefined
   private nightlyTimer: ReturnType<typeof setTimeout> | undefined
-  private manual = false
   private auto = true
   private hour = 3
 
-  constructor(private readonly opts: { preview: boolean; onChange: () => void; onReady: (version: string) => void; onError?: (message: string) => void }) {
+  constructor(private readonly opts: {
+    preview: boolean
+    /** 상태가 바뀜. phase: 받는 %만 바뀐 것이 아니라 단계(확인·받기·준비)가 바뀌었는지. */
+    onChange: (phase: boolean) => void
+    onReady: (version: string) => void
+  }) {
     this.state = { status: this.supported() ? 'idle' : 'unsupported' }
     if (this.state.status === 'unsupported') return
     autoUpdater.autoDownload = true
@@ -45,7 +49,10 @@ export class Updater {
       this.set({ status: 'downloading', version: info.version, percent: 0, checkedAt: new Date().toISOString(), notes: notesFromInfo(info.releaseNotes) })
       void this.loadNotes(info.version)
     })
-    autoUpdater.on('download-progress', p => this.set({ ...this.state, status: 'downloading', percent: Math.round(p.percent) }))
+    autoUpdater.on('download-progress', p => {
+      const percent = Math.round(p.percent)
+      if (this.state.status !== 'downloading' || this.state.percent !== percent) this.set({ ...this.state, status: 'downloading', percent })
+    })
     autoUpdater.on('update-not-available', () => this.set({ status: 'latest', checkedAt: new Date().toISOString() }))
     autoUpdater.on('update-downloaded', info => {
       this.set({ ...this.state, status: 'ready', version: info.version, percent: 100 })
@@ -56,7 +63,6 @@ export class Updater {
     autoUpdater.on('error', err => {
       const message = err?.message?.includes('net::') || err?.message?.includes('ENOTFOUND') ? msg('인터넷에 연결할 수 없어요') : msg('업데이트를 확인하지 못했어요')
       this.set({ status: 'error', message, checkedAt: new Date().toISOString() })
-      if (this.manual) this.opts.onError?.(message)
     })
   }
 
@@ -70,7 +76,7 @@ export class Updater {
     return fs.existsSync(path.join(dir, `Uninstall ${app.getName()}.exe`)) || fs.readdirSync(dir).some(f => /^Uninstall .*\.exe$/i.test(f))
   }
 
-  private set(next: UpdateState) { this.state = next; this.opts.onChange() }
+  private set(next: UpdateState) { const phase = next.status !== this.state.status; this.state = next; this.opts.onChange(phase) }
 
   /** 새 버전의 릴리스 설명(마크다운)을 GitHub에서 읽는다. 실패하면 updater가 준 설명을 그대로 둔다. */
   private async loadNotes(version: string) {
@@ -84,7 +90,7 @@ export class Updater {
     } catch { /* 설명이 없어도 업데이트는 된다 */ }
   }
 
-  /** 자동 업데이트를 켜거나 끈다. 켜면 시작 30초 뒤와 6시간마다 확인해 받아 두고, 매일 새벽 3시에 설치하고 다시 시작한다. */
+  /** 자동 업데이트를 켜거나 끈다. 켜면 시작 30초 뒤와 6시간마다 확인해 받아 두고, 매일 정한 시각(기본 새벽 3시)에 설치하고 다시 시작한다. */
   schedule(enabled: boolean, hour = 3) {
     clearTimeout(this.timer); clearTimeout(this.nightlyTimer)
     this.auto = enabled
@@ -92,14 +98,14 @@ export class Updater {
     if (this.state.status === 'unsupported') return
     autoUpdater.autoInstallOnAppQuit = enabled
     if (!enabled) return
-    const loop = (delay: number) => { this.timer = setTimeout(() => { void this.check(false); loop(CHECK_EVERY_MS) }, delay) }
+    const loop = (delay: number) => { this.timer = setTimeout(() => { void this.check(); loop(CHECK_EVERY_MS) }, delay) }
     loop(FIRST_CHECK_MS)
     const nightly = () => {
       this.nightlyTimer = setTimeout(() => {
         // 잠자기에서 늦게 깨어난 경우 시간대를 벗어났으면 건너뛴다.
         if (inNightlyWindow(new Date(), this.hour)) {
           if (this.state.status === 'ready') this.install()
-          else void this.check(false) // 받기를 마치면 update-downloaded에서 설치
+          else void this.check() // 받기를 마치면 update-downloaded에서 설치
         }
         nightly()
       }, Math.min(msUntilNightly(new Date(), this.hour), 2 ** 31 - 1))
@@ -107,9 +113,8 @@ export class Updater {
     nightly()
   }
 
-  async check(manual = true) {
+  async check() {
     if (this.state.status === 'unsupported' || this.state.status === 'downloading' || this.state.status === 'ready' || this.state.status === 'checking') return this.state
-    this.manual = manual
     try { await autoUpdater.checkForUpdates() } catch { /* error 이벤트에서 처리 */ }
     return this.state
   }

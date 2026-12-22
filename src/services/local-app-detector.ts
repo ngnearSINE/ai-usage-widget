@@ -1,21 +1,32 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import os from 'node:os'
-import { exec } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { LocalLspClient } from './local-lsp-client.js'
 import { CodexAppServerClient } from './codex-app-server-client.js'
 import { ClaudeDesktopClient } from './claude-desktop-client.js'
 import { findClaudeDataDirs, hasDesktopSession } from './claude-desktop-oauth.js'
 import { AppProfiles } from './app-profiles.js'
-import { appDataDir, findExecutable } from './platform-paths.js'
+import { appDataDir, codexHome, findExecutable } from './platform-paths.js'
+import { cliConfigDir, readCliOauth } from './claude-cli-refresh.js'
 import { GrokCliClient, readGrokAuth } from './grok-cli-client.js'
 import { CursorClient } from './cursor-client.js'
 import { CopilotClient, findGh } from './copilot-client.js'
 import { GeminiCliClient } from './gemini-cli-client.js'
 import { msg } from '../common/i18n.js'
+import { CODEX_CLI_BRAND } from './usage-quota.js'
 
-const execAsync = promisify(exec)
+const run = promisify(execFile)
+
+/** 그 이름의 프로그램이 켜져 있는지. Windows는 실행 파일 이름(* 가능), 그 밖은 pgrep 인자. */
+async function isRunning(image: string, pgrep: string[]): Promise<boolean> {
+  try {
+    const { stdout } = process.platform === 'win32'
+      ? await run('tasklist', ['/FI', `IMAGENAME eq ${image}`, '/FO', 'CSV', '/NH'], { timeout: 2500, windowsHide: true })
+      : await run('pgrep', pgrep, { timeout: 2000 })
+    // tasklist는 없을 때도 안내 문장을 돌려준다. 찾은 줄만 따옴표로 시작한다.
+    return process.platform === 'win32' ? stdout.trimStart().startsWith('"') : !!stdout.trim()
+  } catch { return false }
+}
 
 export interface DetectedApp {
   id: string
@@ -33,36 +44,25 @@ export class LocalAppDetector {
     const results: DetectedApp[] = []
 
     // 1. Antigravity IDE 감지
-    const lspProc = await LocalLspClient.detectProcess()
+    // 데스크톱 앱(language_server)과 IDE(language_server_windows_x64)가 함께 띄우는 프로그램으로 안다. 이름이 길어 pgrep은 명령줄(-f)로 찾는다.
+    const [antigravityRunning, desktopRunning] = await Promise.all([
+      isRunning('language_server*', ['-f', 'language_server']),
+      isRunning('Claude.exe', ['-x', 'claude-desktop']),
+    ])
     results.push({
       id: 'local-antigravity',
       name: 'Google Antigravity',
       provider: 'antigravity',
       installed: true,
-      running: !!lspProc,
-      description: lspProc ? msg('현재 실행 중 (무인증 실시간 연동)') : msg('설치됨 (실행 시 자동 연동)'),
+      running: antigravityRunning,
+      description: antigravityRunning ? msg('현재 실행 중 (무인증 실시간 연동)') : msg('설치됨 (실행 시 자동 연동)'),
       iconLetter: 'A',
       brandColor: '#2563EB'
     })
 
     // 2. Claude Code CLI 감지
-    const homeDir = os.homedir()
-    const claudeCredsPath = path.join(homeDir, '.claude', '.credentials.json')
-    let claudeInstalled = false
-    let claudeLoggedIn = false
-
-    if (findExecutable('claude')) claudeInstalled = true
-
-    if (fs.existsSync(claudeCredsPath)) {
-      claudeInstalled = true
-      try {
-        const raw = fs.readFileSync(claudeCredsPath, 'utf-8')
-        const json = JSON.parse(raw)
-        if (json.claudeAiOauth?.accessToken) {
-          claudeLoggedIn = true
-        }
-      } catch {}
-    }
+    const claudeLoggedIn = !!readCliOauth()
+    const claudeInstalled = claudeLoggedIn || !!findExecutable('claude') || fs.existsSync(path.join(cliConfigDir(), '.credentials.json'))
 
     // CLI를 우선 사용하고 실패 시 데스크톱 앱 실시간 세션 또는 기록을 사용한다.
     // 기본 폴더와 다른 프로필 폴더(--user-data-dir로 띄운 계정 등)를 모두 본다.
@@ -70,17 +70,6 @@ export class LocalAppDetector {
     const desktopSessionDetected = desktopDirs.some(dir => hasDesktopSession(dir))
     const desktopHistoryPath = ClaudeDesktopClient.getUsageHistoryPath()
     const desktopDetected = !!desktopHistoryPath && fs.existsSync(desktopHistoryPath)
-    let desktopRunning = false
-    try {
-      if (process.platform === 'win32') {
-        const { stdout } = await execAsync('tasklist /FI "IMAGENAME eq Claude.exe" /FO CSV /NH', { timeout: 2000, windowsHide: true })
-        desktopRunning = /^"Claude\.exe"/im.test(stdout.trim())
-      } else {
-        // Linux 데스크톱 앱(claude-desktop 패키지)의 실행 파일 이름
-        const { stdout } = await execAsync('pgrep -x claude-desktop', { timeout: 2000 })
-        desktopRunning = !!stdout.trim()
-      }
-    } catch {}
     const claudeAvailable = claudeInstalled || desktopSessionDetected || desktopDetected || desktopDirs.length > 0
     results.push({
       id: 'local-claude-code',
@@ -105,7 +94,7 @@ export class LocalAppDetector {
     const appData = appDataDir()
     const codexAuthPaths = [
       path.join(appData, 'orca', 'codex-runtime-home', 'home', 'auth.json'),
-      path.join(homeDir, '.codex', 'auth.json')
+      path.join(codexHome(), 'auth.json')
     ]
     for (const p of codexAuthPaths) {
       if (fs.existsSync(p)) {
@@ -122,8 +111,8 @@ export class LocalAppDetector {
       installed: codexInstalled,
       running: codexLoggedIn,
       description: codexLoggedIn ? msg('로컬 세션 감지됨 (연결 완료)') : (codexInstalled ? msg('설치됨 (연결 가능)') : msg('미설치 (기본 프리셋 제공)')),
-      iconLetter: 'X',
-      brandColor: '#6366F1'
+      iconLetter: CODEX_CLI_BRAND.letter,
+      brandColor: CODEX_CLI_BRAND.color
     })
 
     // 4. Grok CLI 감지 (로그인 토큰이 있으면 연결, 만료 여부는 조회 때 안내)
@@ -141,7 +130,7 @@ export class LocalAppDetector {
     })
 
     // 5. Cursor·GitHub Copilot·Gemini CLI: 로그인 흔적이 있을 때만 목록에 보인다(없으면 목록을 늘리지 않는다).
-    if (CursorClient.isLoggedIn()) results.push({ id: 'local-cursor', name: 'Cursor', provider: 'cursor', installed: true, running: false, description: msg('Cursor 앱 로그인 감지됨'), iconLetter: 'C', brandColor: '#9CA3AF' })
+    if (await CursorClient.isLoggedIn()) results.push({ id: 'local-cursor', name: 'Cursor', provider: 'cursor', installed: true, running: false, description: msg('Cursor 앱 로그인 감지됨'), iconLetter: 'C', brandColor: '#9CA3AF' })
     const copilotPlugin = CopilotClient.hasPluginLogin()
     if (copilotPlugin || findGh()) results.push({ id: 'local-copilot', name: 'GitHub Copilot', provider: 'copilot', installed: true, running: false, description: copilotPlugin ? msg('편집기 Copilot 로그인 감지됨') : msg('GitHub CLI 로그인으로 확인'), iconLetter: 'G', brandColor: '#8B949E' })
     if (GeminiCliClient.isLoggedIn()) results.push({ id: 'local-gemini', name: 'Gemini CLI', provider: 'google', installed: true, running: false, description: msg('Gemini CLI 로그인 감지됨'), iconLetter: 'G', brandColor: '#4E82EE' })

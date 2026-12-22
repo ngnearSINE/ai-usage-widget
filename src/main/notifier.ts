@@ -1,9 +1,9 @@
 import fs from 'node:fs'
-import path from 'node:path'
 import { Notification } from 'electron'
 import type { AccountUsage, WidgetConfig } from '../common/types.js'
 import { evaluateNotifications, inQuietHours, type NotifyState } from '../common/notify-rules.js'
 import { tr } from '../common/i18n.js'
+import { writeFileAtomic } from '../services/file-write.js'
 
 /** 사용량 갱신마다 알림 판정을 돌리고 Windows 알림을 띄운다. 보낸 기록은 파일에 남겨 앱을 다시 켜도 같은 주기에 반복하지 않는다. */
 export class UsageNotifier {
@@ -65,10 +65,7 @@ export class UsageNotifier {
     clearTimeout(this.saveTimer)
     this.saveTimer = undefined
     try {
-      fs.mkdirSync(path.dirname(this.file), { recursive: true })
-      const tmp = `${this.file}.tmp`
-      fs.writeFileSync(tmp, JSON.stringify(this.state), 'utf-8')
-      fs.renameSync(tmp, this.file)
+      writeFileAtomic(this.file, JSON.stringify(this.state))
     } catch (err) { console.warn('[Notifier] 알림 기록을 저장하지 못했습니다:', err) } // i18n-ok
   }
 }

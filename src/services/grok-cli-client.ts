@@ -1,11 +1,11 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { formatCountdown } from '../common/time-utils.js'
-import type { AccountConfig, AccountUsage, QuotaInfo } from '../common/types.js'
+import type { AccountConfig, AccountUsage } from '../common/types.js'
 import { exeName } from './platform-paths.js'
 import { grokNeedsRelogin, refreshGrokTokenIfExpired } from './grok-token-refresh.js'
 import { msg } from '../common/i18n.js'
+import { failedUsage, num, quotaFromUsed as quota } from './usage-quota.js'
 
 /**
  * Grok 사용량. Grok CLI가 로그인해 둔 토큰(~/.grok/auth.json)을 읽고,
@@ -15,7 +15,7 @@ import { msg } from '../common/i18n.js'
  */
 const BILLING_URL = 'https://cli-chat-proxy.grok.com/v1/billing'
 const TIMEOUT_MS = 8000
-const BRAND = '#A1A1AA'
+const BRAND = { name: 'Grok', letter: 'G', color: '#A1A1AA' }
 
 export const GROK_TEXT = {
   notLoggedIn: msg('Grok CLI 로그인이 필요합니다 (grok login)'),
@@ -45,19 +45,7 @@ export function readGrokAuth(file = grokAuthPath()): GrokAuth | null {
   return null
 }
 
-function quota(percentUsed: number, resetTime: string | undefined): QuotaInfo {
-  const used = Math.max(0, Math.min(100, Math.round(percentUsed)))
-  return {
-    remainingFraction: (100 - used) / 100,
-    percentLeft: 100 - used,
-    percentUsed: used,
-    resetTime,
-    resetCountdown: formatCountdown(resetTime),
-    isExhausted: used >= 100,
-  }
-}
-
-const num = (v: unknown) => typeof v === 'number' && Number.isFinite(v) ? v : null
+// 서비스가 준 시각 문자열을 그대로 둔다(usage-quota의 iso는 ISO로 바꿈).
 const iso = (v: unknown) => typeof v === 'string' && Number.isFinite(Date.parse(v)) ? v : undefined
 
 /**
@@ -75,7 +63,7 @@ export function grokUsageFromBilling(account: AccountConfig, monthly: unknown, c
     ? quota(num(cc.creditUsagePercent) ?? 0, iso(cc.billingPeriodEnd) || iso(cc.currentPeriod?.end)) : undefined
   if (!monthlyQuota && !weeklyQuota) throw new Error(GROK_TEXT.unavailable)
   const base = {
-    id: account.id, name: account.name || 'Grok', provider: account.provider, iconLetter: 'G', brandColor: BRAND,
+    id: account.id, name: account.name || BRAND.name, provider: account.provider, iconLetter: BRAND.letter, brandColor: BRAND.color,
     tier: 'Grok CLI', status: 'ready' as const, updatedAt: new Date().toISOString(),
   }
   return monthlyQuota
@@ -95,8 +83,8 @@ export class GrokCliClient {
     // 만료되고 한동안 아무도 갱신하지 않았으면 대신 갱신한 뒤 읽는다(쓰는 중인 토큰은 건드리지 않음).
     await refreshGrokTokenIfExpired(file).catch(() => 'failed' as const)
     const auth = readGrokAuth(file)
-    if (!auth) return this.failed(account, 'unauthenticated', GROK_TEXT.notLoggedIn)
-    if (auth.expiresAt !== null && auth.expiresAt < Date.now() + 30e3) return this.failed(account, 'error', grokNeedsRelogin(file) ? GROK_TEXT.relogin : GROK_TEXT.expired)
+    if (!auth) return failedUsage(account, BRAND, 'unauthenticated', GROK_TEXT.notLoggedIn)
+    if (auth.expiresAt !== null && auth.expiresAt < Date.now() + 30e3) return failedUsage(account, BRAND, 'error', grokNeedsRelogin(file) ? GROK_TEXT.relogin : GROK_TEXT.expired)
     const headers = { authorization: `Bearer ${auth.key}`, 'x-xai-token-auth': 'xai-grok-cli', accept: 'application/json' }
     const get = async (url: string) => {
       const res = await fetch(url, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) })
@@ -109,16 +97,8 @@ export class GrokCliClient {
       const [monthly, credits] = await Promise.all([get(BILLING_URL).catch(err => { if (err.auth) throw err; return null }), get(`${BILLING_URL}?format=credits`)])
       return grokUsageFromBilling(account, monthly, credits)
     } catch (err: any) {
-      return this.failed(account, 'error', err?.name === 'TimeoutError' ? msg('Grok 응답 시간 초과') : err?.message || GROK_TEXT.unavailable)
+      return failedUsage(account, BRAND, 'error', err?.name === 'TimeoutError' ? msg('Grok 응답 시간 초과') : err?.message || GROK_TEXT.unavailable)
     }
   }
 
-  private static failed(account: AccountConfig, status: 'error' | 'unauthenticated', message: string): AccountUsage {
-    return {
-      id: account.id, name: account.name || 'Grok', provider: account.provider, iconLetter: 'G', brandColor: BRAND,
-      status, errorMessage: message,
-      primaryQuota: { remainingFraction: 1, percentLeft: 100, percentUsed: 0, resetCountdown: '--' },
-      updatedAt: new Date().toISOString(),
-    }
-  }
 }

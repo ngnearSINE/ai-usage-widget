@@ -1,6 +1,10 @@
 import type { AccountConfig } from './types.js'
 
 export interface ClaudeOrgSeen { orgUuid: string; label: string; fromCli: boolean }
+/** CLI 로그인은 있는데 이번에 조직을 확인하지 못한 상태(토큰 만료·확인 실패). orgUuid는 CLI 설정 파일에 적힌 조직(모르면 null). */
+export type UnresolvedCli = { orgUuid: string | null } | null
+
+const DEFAULT_NAME = 'Claude Code'
 
 /**
  * 발견된 Claude 조직을 계정 목록에 맞춘다.
@@ -8,19 +12,22 @@ export interface ClaudeOrgSeen { orgUuid: string; label: string; fromCli: boolea
  *   기록·알림·숨김 설정이 카드 ID에 묶여 있어 새 카드를 만들지 않고 이어 쓴다.
  * - 처음 보는 조직은 카드로 추가한다. 한 번 추가했던 조직(seen)은 지운 뒤 다시 넣지 않는다.
  */
-export function syncClaudeOrgAccounts(accounts: AccountConfig[], seenList: string[], orgs: ClaudeOrgSeen[], cliExpired = false) {
+export function syncClaudeOrgAccounts(accounts: AccountConfig[], seenList: string[], orgs: ClaudeOrgSeen[], unresolvedCli: UnresolvedCli = null) {
   const seen = new Set(seenList)
   let next = [...accounts], changed = false
   if (!orgs.length) return { accounts: next, seen: [...seen], changed }
   const free = (o: ClaudeOrgSeen) => !next.some(a => a.orgUuid === o.orgUuid)
   const legacy = next.find(a => a.provider === 'claude' && !a.orgUuid && !a.homeDir && !a.customMock)
-  // CLI 로그인은 있는데 토큰이 만료돼 어느 조직인지 모르면, 조직이 여럿일 때 예전 카드를 엉뚱한 조직에 묶지 않도록 이번에는 미룬다
-  // (CLI를 다시 쓰면 토큰이 새로 고쳐져 맞는 조직에 묶인다). 그동안 예전 카드는 전처럼 CLI 경로로 보인다.
-  if (legacy && cliExpired && orgs.length > 1 && !orgs.some(o => o.fromCli)) return { accounts: next, seen: [...seen], changed }
   if (legacy) {
-    const target = orgs.find(o => o.fromCli && free(o)) || orgs.find(free)
-    if (target) {
-      next = next.map(a => a === legacy ? { ...a, orgUuid: target.orgUuid, name: a.name === 'Claude Code' ? target.label : a.name } : a)
+    // 예전 카드는 CLI 로그인을 보던 카드다. CLI의 조직을 이번에 확인하지 못했으면 설정 파일에 적힌 조직에 묶고,
+    // 그것도 모르면 엉뚱한 조직에 영구히 묶이지 않게 미룬다(그동안 예전 카드는 전처럼 CLI 경로로 보인다).
+    const known = orgs.find(o => o.fromCli && free(o))
+    if (!known && unresolvedCli && !unresolvedCli.orgUuid) return { accounts: next, seen: [...seen], changed }
+    const target = known || (unresolvedCli
+      ? orgs.find(o => o.orgUuid === unresolvedCli.orgUuid) || { orgUuid: unresolvedCli.orgUuid!, label: legacy.name }
+      : orgs.find(free))
+    if (target && !next.some(a => a.orgUuid === target.orgUuid)) {
+      next = next.map(a => a === legacy ? { ...a, orgUuid: target.orgUuid, name: a.name === DEFAULT_NAME ? target.label : a.name } : a)
       seen.add(target.orgUuid)
       changed = true
     }

@@ -3,9 +3,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import type { AccountConfig, AccountUsage } from '../common/types.js'
-import { parseClaudeDesktopLiveUsage, parseRetryAfterMs, readClaudeDesktopTokens } from './claude-desktop-oauth.js'
-import { cliConfigDir, cliNeedsRelogin, refreshCliTokenIfExpired } from './claude-cli-refresh.js'
+import { claudeOAuthHeaders as headers, ClaudeRateLimitError, parseClaudeDesktopLiveUsage, readClaudeDesktopTokens, requestClaudeUsage } from './claude-desktop-oauth.js'
+import { cliConfigDir, cliNeedsRelogin, cliOauthExpired, readCliOauth, refreshCliTokenIfExpired } from './claude-cli-refresh.js'
 import { msg } from '../common/i18n.js'
+import type { UnresolvedCli } from '../common/claude-org-sync.js'
 
 /**
  * Claude 조직(팀/개인)별 사용량. 한 계정(이메일)이 여러 조직에 속할 수 있고 한도와 로그인 토큰은 조직마다 따로다.
@@ -62,45 +63,37 @@ export function groupClaudeOrgs(found: Array<{ token: ClaudeToken; profile: Clau
   return [...byOrg.values()].sort((a, b) => Number(b.kind !== '개인') - Number(a.kind !== '개인') || a.label.localeCompare(b.label)) // i18n-ok
 }
 
+/** CLI 설정 파일(~/.claude.json의 oauthAccount)에 적힌 조직. 토큰이 만료돼도 읽을 수 있다. */
+function cliOrgUuid(): string | null {
+  const file = process.env.CLAUDE_CONFIG_DIR ? path.join(cliConfigDir(), '.claude.json') : path.join(os.homedir(), '.claude.json')
+  try { const id = JSON.parse(fs.readFileSync(file, 'utf-8'))?.oauthAccount?.organizationUuid; return typeof id === 'string' && id ? id : null } catch { return null }
+}
+
 /**
- * CLI 로그인이 만료된 조직과 만료된 지 몇 시간인지. 조직은 CLI 설정(~/.claude.json의 oauthAccount)에서 읽는다.
+ * CLI 로그인이 만료된 조직과 만료된 지 몇 시간인지.
  * 만료되고 10분이 지나면 위젯이 대신 갱신한다(claude-cli-refresh). 그 전이나 갱신 토큰까지 끝났을 때 이 안내를 쓴다.
  */
 export function cliExpiredOrg(): { orgUuid: string; hours: number } | null {
-  const dir = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')
-  try {
-    const oauth = JSON.parse(fs.readFileSync(path.join(dir, '.credentials.json'), 'utf-8')).claudeAiOauth
-    if (typeof oauth?.expiresAt !== 'number' || oauth.expiresAt > Date.now()) return null
-    const cfgFile = process.env.CLAUDE_CONFIG_DIR ? path.join(dir, '.claude.json') : path.join(os.homedir(), '.claude.json')
-    const orgUuid = JSON.parse(fs.readFileSync(cfgFile, 'utf-8'))?.oauthAccount?.organizationUuid
-    return typeof orgUuid === 'string' && orgUuid ? { orgUuid, hours: (Date.now() - oauth.expiresAt) / 3600e3 } : null
-  } catch { return null }
+  const oauth = readCliOauth(), orgUuid = oauth && cliOauthExpired(oauth) ? cliOrgUuid() : null
+  return orgUuid ? { orgUuid, hours: (Date.now() - oauth!.expiresAt!) / 3600e3 } : null
 }
+/** 찾은 조직에 CLI 로그인의 조직이 없을 때: CLI 로그인이 있으면 설정 파일에 적힌 조직, 로그인 자체가 없으면 null. */
+export const unresolvedCli = (orgs: ClaudeOrg[]): UnresolvedCli => orgs.some(o => o.tokens.some(t => t.source === 'cli')) || !readCliOauth() ? null : { orgUuid: cliOrgUuid() }
 export const cliExpiredMessage = (hours: number) => cliNeedsRelogin()
   ? msg('Claude Code CLI 로그인 기간(약 한 달)이 끝났어요. 터미널에서 claude를 실행해 다시 로그인해 주세요')
   : hours < 1 ? msg('Claude Code CLI 토큰이 방금 만료됐어요. 앱이 곧 자동으로 다시 연결해요(바로 하려면 터미널에서 claude 실행)')
   : hours < 48 ? msg('Claude Code CLI 토큰이 {n}시간 전에 만료됐어요. 앱이 곧 자동으로 다시 연결해요(바로 하려면 터미널에서 claude 실행)', { n: Math.floor(hours) })
   : msg('Claude Code CLI 토큰이 {n}일 전에 만료됐어요. 앱이 곧 자동으로 다시 연결해요(바로 하려면 터미널에서 claude 실행)', { n: Math.floor(hours / 24) })
 
-/** CLI 로그인 파일은 있는데 토큰이 만료된 상태(어느 조직인지 아직 모름). */
-export function cliTokenExpired(dir = cliConfigDir()): boolean {
-  try {
-    const oauth = JSON.parse(fs.readFileSync(path.join(dir, '.credentials.json'), 'utf-8')).claudeAiOauth
-    return typeof oauth?.accessToken === 'string' && typeof oauth.expiresAt === 'number' && oauth.expiresAt <= Date.now()
-  } catch { return false }
-}
+/** CLI 로그인 파일은 있는데 토큰이 만료된 상태. */
+const cliTokenExpired = (dir: string) => { const o = readCliOauth(dir); return !!o && cliOauthExpired(o) }
 
 function readCliToken(dir = cliConfigDir()): ClaudeToken | null {
-  try {
-    const oauth = JSON.parse(fs.readFileSync(path.join(dir, '.credentials.json'), 'utf-8')).claudeAiOauth
-    if (typeof oauth?.accessToken !== 'string' || !oauth.accessToken) return null
-    const expiresAt = typeof oauth.expiresAt === 'number' ? oauth.expiresAt : null
-    if (expiresAt !== null && expiresAt <= Date.now()) return null
-    return { token: oauth.accessToken, expiresAt, source: 'cli', scopes: Array.isArray(oauth.scopes) ? oauth.scopes : [] }
-  } catch { return null }
+  const o = readCliOauth(dir)
+  if (!o || cliOauthExpired(o)) return null
+  return { token: o.accessToken!, expiresAt: o.expiresAt ?? null, source: 'cli', scopes: Array.isArray(o.scopes) ? o.scopes : [] }
 }
 
-const headers = (token: string) => ({ Authorization: `Bearer ${token}`, 'anthropic-beta': 'oauth-2025-04-20', Accept: 'application/json' })
 const fingerprint = (token: string) => createHash('sha256').update(token).digest('hex').slice(0, 16)
 
 export class ClaudeOrgs {
@@ -115,7 +108,9 @@ export class ClaudeOrgs {
 
   static discover(force = false): Promise<ClaudeOrg[]> {
     if (!force && Date.now() - this.discoveredAt < DISCOVER_TTL_MS) return Promise.resolve(this.orgs)
-    this.pending ||= this.scan().finally(() => { this.pending = null })
+    // 도는 중인 찾기는 바뀌기 전 폴더 목록으로 시작했으므로, 꼭 새로 찾아야 하면 끝난 뒤 한 번 더 찾는다.
+    if (this.pending) return force ? this.pending.then(() => this.discover(true)) : this.pending
+    this.pending = this.scan().finally(() => { this.pending = null })
     return this.pending
   }
 
@@ -125,10 +120,18 @@ export class ClaudeOrgs {
     if (cli) tokens.push(cli)
     for (const t of await readClaudeDesktopTokens()) tokens.push({ token: t.token, expiresAt: t.expiresAt, source: 'desktop', scopes: t.scopes, dir: t.dir })
     const found: Array<{ token: ClaudeToken; profile: ClaudeProfile }> = []
+    const unknown: ClaudeToken[] = []
     await Promise.all(tokens.map(async token => {
       const profile = await this.profileOf(token.token)
       if (profile) found.push({ token, profile })
+      else unknown.push(token)
     }))
+    // 새 토큰의 조직을 이번에 확인하지 못했으면(네트워크 오류 등) 같은 곳(CLI·그 프로필 폴더)에서 왔던 만료 전 토큰을 이어 쓴다.
+    // 하나만 실패해도 그 조직이 목록에서 빠져 '로그인 정보를 찾지 못했어요'로 보이지 않게.
+    const now = Date.now(), sameSource = (a: ClaudeToken, b: ClaudeToken) => a.source === b.source && a.dir === b.dir
+    for (const org of this.orgs) for (const t of org.tokens) {
+      if ((t.expiresAt ?? Infinity) > now && unknown.some(u => sameSource(u, t)) && !found.some(x => x.token.token === t.token)) found.push({ token: t, profile: org })
+    }
     // 한 번도 조직을 확인하지 못했으면(네트워크 오류 등) 지난 결과를 유지한다.
     if (found.length || !tokens.length) this.orgs = groupClaudeOrgs(found)
     this.discoveredAt = Date.now()
@@ -211,17 +214,16 @@ export class ClaudeOrgs {
     let lastStatus = 0
     for (const t of tokens) {
       // 한 토큰의 네트워크 오류(시간 초과 등)로 나머지 토큰을 건너뛰지 않는다.
-      let res: Response
-      try { res = await fetch(`${API}/usage`, { headers: headers(t.token), signal: AbortSignal.timeout(5000), redirect: 'error' }) }
-      catch { continue }
-      if (res.status === 429) {
-        await res.body?.cancel().catch(() => {})
+      let res: Response | number
+      try { res = await requestClaudeUsage(t.token) }
+      catch (err) {
+        if (!(err instanceof ClaudeRateLimitError)) continue
         const strikes = (this.strikes.get(key) || 0) + 1
         this.strikes.set(key, strikes)
-        this.backoffUntil.set(key, Date.now() + rateLimitWait(parseRetryAfterMs(res.headers.get('retry-after')), strikes))
+        this.backoffUntil.set(key, Date.now() + rateLimitWait(err.retryAfterMs, strikes))
         return this.whileLimited(key, account, msg('Claude 사용량 API 요청 제한(HTTP 429)'))
       }
-      if (!res.ok) { lastStatus = res.status; await res.body?.cancel().catch(() => {}); continue }
+      if (typeof res === 'number') { lastStatus = res; continue }
       const usage = parseClaudeDesktopLiveUsage(await res.json(), account)
       const result: AccountUsage = {
         ...usage, name: account.name || org?.label || 'Claude', dataSource: t.source === 'cli' ? 'claude-cli' : 'claude-desktop-live',
